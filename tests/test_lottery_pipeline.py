@@ -35,6 +35,7 @@ from lottery_pipeline import (
     stage,
     update,
     validate_payloads,
+    verify_draw_tables,
     verify_public,
     write_payloads,
 )
@@ -629,9 +630,35 @@ warnings.warn("Unverified HTTPS request is being made to host 'example.com'.", I
             write_payloads(staged, full_christmas_draw())
             self.assertFalse(publish(NAVIDAD, staged, live, 2026, now=draw_time(NAVIDAD)))
             self.assertEqual(json.loads((live / NAVIDAD.current_status_file).read_text()), current)
+            with self.assertRaisesRegex(PipelineError, "officially-verified"):
+                promote(NAVIDAD, live, 4, 2026, officially_verified=False)
+            promote(NAVIDAD, live, 4, 2026, officially_verified=True)
+            self.assertEqual(json.loads((live / NAVIDAD.current_status_file).read_text()),
+                             current_status_payload(NAVIDAD, 4))
+            self.assertEqual(json.loads((live / NAVIDAD.numbers_file).read_text()), data[NAVIDAD.numbers_file])
+            with self.assertRaisesRegex(PipelineError, "not below"):
+                promote(NAVIDAD, live, 4, 2026, officially_verified=True)
         data[NAVIDAD.current_status_file] = current_status_payload(NAVIDAD, 4)
         with self.assertRaisesRegex(PipelineError, "CurrentStatus"):
             validate_payloads(NAVIDAD, data, 2026, require_explicit_year=True)
+
+    def test_selae_extractions_identify_even_an_equal_value_substitution(self):
+        data = full_christmas_draw()
+        summary = data[NAVIDAD.summary_file]
+        direct = {summary[key]: value for key, value in NAVIDAD.minimum_major_prizes}
+        direct.update({number: 1000 for number in range(7000, 8794)})
+        rows = "".join(
+            f"<tr><td><p>{number:05d}</p><br><span>{value:,}</span> €</td></tr>".replace(",", ".")
+            for number, value in direct.items()
+        )
+        html = f'<table class="tablaDetalle alambres">{rows}<tr><td><p>--</p><span>--</span></td></tr></table>'
+        verify_draw_tables(data, html)
+        with self.assertRaisesRegex(PipelineError, "differ on 2 numbers"):
+            verify_draw_tables(data, html.replace("<p>07001</p>", "<p>09876</p>"))
+        with self.assertRaisesRegex(PipelineError, "duplicate SELAE"):
+            verify_draw_tables(data, html.replace("<p>07001</p>", "<p>07002</p>"))
+        with self.assertRaisesRegex(PipelineError, "differ on 1807 numbers"):
+            verify_draw_tables(data, "<html></html>")
 
     def test_current_status_contract_is_validated_exactly(self):
         payloads = candidate(NAVIDAD, {"numero1": 12345}, {"12345": "4000000"})

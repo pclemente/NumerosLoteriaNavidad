@@ -629,8 +629,8 @@ def _validate_summary_coverage(
 
 def _validate_christmas_prizes(
     summary: dict[str, int], prizes: dict[str, int], status: int, pending_pedreas: int = 0
-) -> None:
-    """Check prizes per series without generating a single winning number for publication."""
+) -> set[int]:
+    """Validate the distribution and identify the pedreas included in the totals."""
     winners = [summary[key] for key in NAVIDAD.five_digit_summary_keys]
     drawn = {n for n in winners if n >= 0}
     if len(drawn) != sum(n >= 0 for n in winners):
@@ -640,7 +640,7 @@ def _validate_christmas_prizes(
         # draw would also have refunds, endings or majors, and must not pass.
         if len(prizes) > 1794 or any(value != 1000 for value in prizes.values()):
             raise PipelineError("no drawn summary prizes: expected only Navidad pedreas")
-        return
+        return {int(number) for number in prizes}
 
     total = sum(prizes.values())
     if total > NAVIDAD.expected_total:
@@ -672,14 +672,14 @@ def _validate_christmas_prizes(
             if number != winners[0]:
                 components[number].append(200)
     actual = {int(key): value for key, value in prizes.items()}
-    pedreas = 0
+    pedreas: set[int] = set()
     for number, value in actual.items():
         parts = components.get(number, ())
         extra = value - sum(parts)
         if extra == 0:
             continue
         if extra == 1000 and number not in drawn:
-            pedreas += 1
+            pedreas.add(number)
             continue
         if extra == 1000 and status == 1:
             # In the 2025 provisional feed two main-prize rows later grew
@@ -694,10 +694,43 @@ def _validate_christmas_prizes(
             possible |= {subtotal + part for subtotal in possible}
         if value not in possible:
             raise PipelineError(f"unexpected Navidad prize {value} for {number:05d}")
-    if pedreas > 1794:
+    if len(pedreas) > 1794:
         raise PipelineError("too many Navidad pedreas")
-    if status >= 2 and (pedreas + pending_pedreas != 1794 or not components.keys() <= actual.keys()):
+    if status >= 2 and (len(pedreas) + pending_pedreas != 1794 or not components.keys() <= actual.keys()):
         raise PipelineError("incomplete Navidad final prize coverage")
+    return pedreas
+
+
+def verify_draw_tables(
+    payloads: dict[str, dict[str, Any]], html: str
+) -> None:
+    """Compare all 1,807 direct extractions, including overlapping ticket prizes."""
+    validate_payloads(NAVIDAD, payloads, NAVIDAD.year, require_explicit_year=True, strict_final=True)
+    summary = _summary_values(NAVIDAD, payloads[NAVIDAD.summary_file])
+    prizes = _prizes(NAVIDAD, payloads[NAVIDAD.numbers_file])
+    pedreas = _validate_christmas_prizes(summary, prizes, 4)
+    expected = {summary[key]: amount for key, amount in NAVIDAD.minimum_major_prizes}
+    expected.update({number: 1000 for number in pedreas})
+    observed: dict[int, int] = {}
+    for cell in BeautifulSoup(html, "html.parser").select("table.alambres tr td"):
+        number, amount = cell.find("p"), cell.find("span")
+        if number is None or amount is None:
+            raise PipelineError("malformed SELAE table cell")
+        label = number.get_text(strip=True)
+        value = amount.get_text(strip=True)
+        if label == value == "--":
+            continue
+        if not re.fullmatch(r"[0-9]{5}", label):
+            raise PipelineError("invalid number in SELAE table")
+        key = int(label)
+        if key in observed:
+            raise PipelineError(f"duplicate SELAE extraction {label}")
+        observed[key] = _currency_value(value)
+    mismatches = sorted(n for n in expected.keys() | observed.keys() if expected.get(n) != observed.get(n))
+    if mismatches:
+        raise PipelineError(
+            f"SELAE tables differ on {len(mismatches)} numbers, first {mismatches[0]:05d}"
+        )
 
 
 def _validate_current_status(
@@ -1181,7 +1214,12 @@ def promote(
         require_explicit_year=True,
         strict_final=True,
     )
-    if status <= metadata["status"]:
+    summary = payloads[config.summary_file]
+    if status == metadata["status"] == 4 and summary.get("verificationMethod") == "draw_tables":
+        # A subsequent explicit PDF check changes provenance, not ticket payouts.
+        summary.pop("verificationMethod")
+        summary.pop("sourceUrl", None)
+    elif status <= metadata["status"]:
         raise PipelineError(f"current status {metadata['status']} is not below {status}")
     payloads[config.numbers_file]["status"] = str(status)
     payloads[config.summary_file]["status"] = status
@@ -1231,6 +1269,9 @@ def parser() -> argparse.ArgumentParser:
     validate_parser.add_argument("--directory", type=Path, required=True)
     validate_parser.add_argument("--expected-year", type=int, required=True)
     validate_parser.add_argument("--strict-final", action="store_true")
+    validate_parser.add_argument(
+        "--draw-tables", type=Path, help="compare a complete Navidad result with SELAE extraction HTML"
+    )
 
     publish_parser = subcommands.add_parser("publish", help="copy a validated candidate to output")
     publish_parser.add_argument("draw", choices=CONFIGS)
@@ -1296,6 +1337,15 @@ def main(argv: list[str] | None = None) -> int:
                 require_explicit_year=True,
                 strict_final=args.strict_final,
             )
+            if args.draw_tables is not None:
+                if config.key != "navidad":
+                    raise PipelineError("draw tables are supported for Navidad only")
+                try:
+                    html = args.draw_tables.read_text(encoding="utf-8", errors="replace")
+                except OSError as error:
+                    raise PipelineError(f"cannot read draw tables: {error}") from error
+                verify_draw_tables(payloads, html)
+                print("all 1,807 SELAE extractions match")
             print(f"valid {config.label} candidate: {_metadata_line(metadata)}")
         elif args.command == "publish":
             changed = publish(config, args.candidate, args.output, args.confirm_year)

@@ -174,6 +174,24 @@ Para comprobar qué reciben los clientes, con la copia local sincronizada con
 python lottery_pipeline.py verify-public navidad --attempts 4
 ```
 
+La publicación de Navidad del 22 de diciembre de 2026 usa el estado `4` para que
+iOS muestre los premios como definitivos. Se cotejaron las 1.807 extracciones
+publicadas en las [tablas de SELAE](https://www.loteriasyapuestas.es/es/loteria-nacional/tablas-y-alambres.provisional)
+con el [listado de El Mundo](https://e00-loterias.uecdn.es/navidad.json).
+Los 14.006 números premiados suman 14 millones de euros por serie. Al publicar,
+las tablas aún se identificaban como provisionales. La comprobación con el PDF
+oficial es independiente. Las versiones anteriores de iOS muestran «Lista
+oficial» para cualquier estado `4`.
+
+Para repetir la comparación se puede guardar el HTML de las tablas de SELAE
+del mismo sorteo. Esta comprobación es de solo lectura. Detecta también los
+cambios de pedrea entre dos números que mantienen el total repartido.
+
+```bash
+python lottery_pipeline.py validate navidad --directory output --expected-year 2026 \
+  --strict-final --draw-tables /ruta/a/tablas.html
+```
+
 Cuando exista lista oficial, primero se contrasta con ella. La promoción exige
 resumen completo, cobertura por terminaciones, mínimo de números y fondo total
 esperado. El estado `4` además requiere una confirmación explícita:
@@ -210,11 +228,13 @@ usará como fuente futura sin contrastarlo antes con la lista oficial.
 | `1` | `in_progress` | `El sorteo está en curso.` |
 | `2` | `completed_pending_verification` | `El sorteo ha finalizado.` |
 | `3` | `official_list_available` | `La lista oficial del sorteo está disponible.` |
+| `4` | `results_cross_checked` | `Sorteo finalizado. Premios contrastados con las extracciones de SELAE.` |
 | `4` | `officially_verified` | `Los resultados del sorteo se han verificado con la lista oficial.` |
 
 `drawDate` y `timezone` permanecen fijos durante toda la temporada. El estado
-`3` requiere una lista oficial en PDF y el `4`, que el listado se haya
-contrastado con ella.
+`3` indica que existe lista oficial en PDF. En `4`, el campo `state` distingue
+la comprobación con las extracciones de la verificación con la lista oficial.
+El resumen contiene `verificationMethod: "draw_tables"` y `sourceUrl` en el primer caso.
 
 El endpoint es un fichero estático y cambia al publicar resultados validados,
 no por el mero paso del reloj. Si `drawDate` ya ha pasado y todavía devuelve
