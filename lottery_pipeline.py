@@ -736,9 +736,19 @@ def validate_payloads(
     if status == 0:
         if drawn_count or prizes:
             raise PipelineError("status 0 payload contains published prizes")
-    else:
-        if not prizes or (drawn_count == 0 and (config.key != "navidad" or status != 1)):
-            raise PipelineError(f"status {status} payload has no results")
+    elif status == 1 and config.key == "navidad" and drawn_count == 0:
+        # A confirmed start can precede RTVE's first award. An empty list
+        # keeps tickets pending and must not reset a previous publication.
+        if not prizes and (
+            expected_year != config.year
+            or numbers.get("year") != str(config.year)
+            or summary.get("year") != config.year
+            or status_payload.get("year") != config.year
+            or _integer(summary.get("timestamp"), "start time") < config.draw_datetime.timestamp()
+        ):
+            raise PipelineError("empty live draw requires a current-year start timestamp")
+    elif not prizes or not drawn_count:
+        raise PipelineError(f"status {status} payload has no results")
     if status >= 2 and drawn_count != len(summary_values):
         raise PipelineError(f"status {status} summary still has pending prizes")
     if strict_final:
@@ -944,7 +954,7 @@ def update(config: DrawConfig, output_dir: Path, confirm_year: int) -> bool:
         except NoResultsYet:
             existing = inspect(config, output_dir)
             if existing["year"] > config.year or (
-                existing["year"] == config.year and existing["status"] != 0
+                existing["year"] == config.year and existing["numbers"] > 0
             ):
                 raise
             print("waiting for first awards; published files preserved")
