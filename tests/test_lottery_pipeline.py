@@ -23,6 +23,7 @@ from lottery_pipeline import (
     _numbers_urls,
     build_candidate,
     current_status_payload,
+    fetch_source,
     fetch_text,
     inspect,
     parse_numbers_html,
@@ -338,6 +339,28 @@ class PipelineTests(unittest.TestCase):
             with self.assertRaises(requests.exceptions.SSLError):
                 fetch_text(url)
             self.assertEqual(get.call_count, 1)
+
+    def test_summary_and_ranges_share_fresh_minute_without_changing_range_ids(self):
+        root = NAVIDAD.source_root
+        expected = _numbers_urls(NAVIDAD)
+        def source(url):
+            original = url.partition("?")[0]
+            if original == root:
+                return summary_html(NAVIDAD, {"numero6": 42001})
+            return numbers_html(NAVIDAD, {"42001": "60000"} if original == expected[8] else {})
+
+        for minute in (100, 102):
+            with self.subTest(minute=minute), patch(
+                "lottery_pipeline.time.time", return_value=minute * 60 + 59
+            ), patch("lottery_pipeline.fetch_text", side_effect=source) as fetch:
+                summary, ranges = fetch_source(NAVIDAD)
+                self.assertCountEqual(
+                    [call.args[0] for call in fetch.call_args_list],
+                    [f"{url}?minute={minute}" for url in [root, *expected]],
+                )
+                self.assertEqual([url for url, _ in ranges], expected)
+                data = build_candidate(NAVIDAD, summary, ranges, now=draw_time(NAVIDAD))
+                self.assertEqual(data[NAVIDAD.numbers_file]["42001"], "60000")
 
     def test_only_rtve_insecure_request_warning_is_suppressed(self):
         code = """
