@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
@@ -204,7 +204,7 @@ CURRENT_STATUS_DETAILS = {
     1: ("in_progress", "El sorteo está en curso."),
     2: (
         "completed_pending_verification",
-        "El sorteo ha finalizado y está pendiente de verificación oficial.",
+        "El sorteo ha finalizado.",
     ),
     3: ("official_list_available", "La lista oficial del sorteo está disponible."),
     4: (
@@ -619,7 +619,7 @@ def _validate_summary_coverage(
 
 
 def _validate_christmas_prizes(
-    summary: dict[str, int], prizes: dict[str, int], status: int
+    summary: dict[str, int], prizes: dict[str, int], status: int, pending_pedreas: int = 0
 ) -> None:
     """Check prizes per series without generating a single winning number for publication."""
     winners = [summary[key] for key in NAVIDAD.five_digit_summary_keys]
@@ -636,7 +636,7 @@ def _validate_christmas_prizes(
     total = sum(prizes.values())
     if total > NAVIDAD.expected_total:
         raise PipelineError(f"prize fund exceeds {NAVIDAD.expected_total}")
-    if status >= 2 and total != NAVIDAD.expected_total:
+    if status >= 2 and total + pending_pedreas * 1000 != NAVIDAD.expected_total:
         raise PipelineError(f"prize fund is {total}; expected {NAVIDAD.expected_total}")
 
     # Each announced major makes a set of amounts possible. Unversioned range
@@ -687,7 +687,7 @@ def _validate_christmas_prizes(
             raise PipelineError(f"unexpected Navidad prize {value} for {number:05d}")
     if pedreas > 1794:
         raise PipelineError("too many Navidad pedreas")
-    if status >= 2 and (pedreas != 1794 or not components.keys() <= actual.keys()):
+    if status >= 2 and (pedreas + pending_pedreas != 1794 or not components.keys() <= actual.keys()):
         raise PipelineError("incomplete Navidad final prize coverage")
 
 
@@ -787,12 +787,19 @@ def validate_payloads(
             raise PipelineError("final validation requires a completed status")
         _validate_final_coverage(config, summary_values, prizes)
     if config.key == "navidad" and (require_explicit_year or strict_final):
-        _validate_christmas_prizes(summary_values, prizes, status)
+        pending = summary.get("pendingPedreas", 0)
+        if "pendingPedreas" in summary and (
+            status != 2 or strict_final or type(pending) is not int or not 0 < pending < 1794
+        ):
+            raise PipelineError("pending pedreas allowed only after closing and before verification")
+        _validate_christmas_prizes(summary_values, prizes, status, pending)
         if "correctedAt" in summary or "prizeTotal" in summary:
-            corrected = _integer(summary.get("correctedAt"), "correction timestamp")
-            if (drawn_count != len(summary_values)
-                    or not config.draw_datetime.timestamp() <= corrected <= summary["timestamp"]
-                    or summary.get("prizeTotal") != sum(prizes.values())):
+            if (
+                drawn_count != len(summary_values)
+                or any(type(summary.get(key)) is not int for key in ("timestamp", "correctedAt", "prizeTotal"))
+                or not config.draw_datetime.timestamp() <= summary["correctedAt"] <= summary["timestamp"]
+                or summary["prizeTotal"] != sum(prizes.values())
+            ):
                 raise PipelineError("inconsistent Navidad correction metadata")
 
     return {"year": expected_year, "status": status, "summary": drawn_count, "numbers": len(prizes)}
@@ -854,11 +861,18 @@ def _report_navidad_progress(html: str, candidate: dict[str, dict[str, Any]]) ->
     )
     # A link is a review aid only. It cannot confirm an official result.
     for link in BeautifulSoup(html, "html.parser").find_all("a", href=True):
-        target = link["href"].split("?", 1)[0].split("#", 1)[0]
-        if str(NAVIDAD.year) in target and re.fullmatch(
-            r"https://www\.(?:loteriasyapuestas|rtve)\.es/[-a-zA-Z0-9_./%]+\.pdf", target, re.I
+        target = urljoin(NAVIDAD.source_root, link["href"]).split("?", 1)[0].split("#", 1)[0]
+        if not re.fullmatch(
+            r"https://www\.(?:loteriasyapuestas|rtve)\.es/[-a-zA-Z0-9_./%]+", target, re.I
         ):
+            continue
+        label = " ".join(link.stripped_strings)
+        if str(NAVIDAD.year) not in target and str(NAVIDAD.year) not in label:
+            continue
+        if target.lower().endswith(".pdf"):
             print(f"RTVE: PDF for review {target}")
+        elif re.search(r"(?:lista(?:do)? oficial|lista(?:do)? complet[oa]|sorteo (?:ha )?(?:finalizado|terminado))", label, re.I):
+            print(f"RTVE: results for review {target}")
 
 
 def stage(config: DrawConfig, destination: Path) -> dict[str, int]:
@@ -932,6 +946,25 @@ def _ensure_monotonic(
             raise PipelineError(f"candidate retracts or changes summary prize {key}")
 
 
+def mark_draw_finished(payloads: dict[str, dict[str, Any]]) -> None:
+    """An observed end of the draw does not certify RTVE's list as official."""
+    config = NAVIDAD
+    summary = payloads[config.summary_file]
+    if summary["status"] != 1:
+        raise PipelineError("only a live Navidad draw can be closed")
+    total = sum(_prizes(config, payloads[config.numbers_file]).values())
+    missing, remainder = divmod(config.expected_total - total, 1000)
+    if remainder or missing < 0:
+        raise PipelineError("missing amounts do not match pedreas")
+    if missing:
+        summary["pendingPedreas"] = missing
+    summary["status"] = 2
+    payloads[config.numbers_file]["status"] = "2"
+    payloads[config.status_file]["status"] = 2
+    payloads[config.current_status_file] = current_status_payload(config, 2)
+    validate_payloads(config, payloads, config.year, require_explicit_year=True)
+
+
 def publish(
     config: DrawConfig,
     candidate_dir: Path,
@@ -992,6 +1025,9 @@ def publish(
                 return False
             if config.key == "navidad":
                 _preserve_prize_order(config, current[config.summary_file], candidate[config.summary_file])
+                if current_status == 2 and candidate_status == 1 and "pendingPedreas" in current[config.summary_file]:
+                    # Continue accepting delayed prizes without reopening the draw.
+                    mark_draw_finished(candidate)
                 # A device can miss the edition that first carried a reviewed
                 # correction. Keep its date through all later live updates.
                 corrected_at = current[config.summary_file].get("correctedAt")
@@ -1104,8 +1140,17 @@ def promote(
 ) -> None:
     if confirm_year != config.year:
         raise PipelineError(f"confirmation year must be {config.year}")
+    if status == 2 and config.key == "navidad":
+        now = _require_draw_started(config)
+        payloads = _read_payloads(config, directory, include_current_status=True)
+        validate_payloads(config, payloads, config.year, require_explicit_year=True)
+        mark_draw_finished(payloads)
+        payloads[config.summary_file]["timestamp"] = int(now.timestamp())
+        validate_payloads(config, payloads, config.year, require_explicit_year=True)
+        write_payloads(directory, payloads)
+        return
     if status not in {3, 4}:
-        raise PipelineError("promotion status must be 3 or 4")
+        raise PipelineError("promotion status must be 2 for Navidad or 3 or 4")
     if status == 4 and not officially_verified:
         raise PipelineError("status 4 requires --officially-verified")
     payloads = _read_payloads(config, directory, include_current_status=True)

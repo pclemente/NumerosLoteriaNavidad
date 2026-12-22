@@ -294,6 +294,20 @@ class PipelineTests(unittest.TestCase):
         self.assertNotIn("example.org", str(log.call_args_list))
         self.assertEqual(data[NAVIDAD.status_file]["status"], 2)
 
+    def test_review_links_resolve_relative_documents_for_the_correct_draw(self):
+        html = (
+            '<a href="/doc/premios.pdf">Premios 2026</a>'
+            '<a href="/noticias/2026/navidad/">Lista oficial de Navidad</a>'
+            '<a href="//example.org/2026.pdf">Premios</a>'
+            '<a href="/doc/2025.pdf">Lista oficial 2025</a>'
+        )
+        with patch("builtins.print") as log:
+            _report_navidad_progress(html, full_christmas_draw())
+        self.assertIn("https://www.rtve.es/doc/premios.pdf", str(log.call_args_list))
+        self.assertIn("https://www.rtve.es/noticias/2026/navidad/", str(log.call_args_list))
+        self.assertNotIn("example.org", str(log.call_args_list))
+        self.assertNotIn("2025.pdf", str(log.call_args_list))
+
     def test_partial_candidate_has_explicit_consistent_year_and_status(self):
         payloads = candidate(NAVIDAD, {"numero1": 12345}, {"12345": "4000000"})
         metadata = validate_payloads(
@@ -570,6 +584,28 @@ warnings.warn("Unverified HTTPS request is being made to host 'example.com'.", I
         payloads[NAVIDAD.numbers_file]["7001"] = "2000"
         with self.assertRaisesRegex(PipelineError, "unexpected final amount"):
             validate_payloads(NAVIDAD, payloads, 2026, require_explicit_year=True, strict_final=True)
+
+    def test_confirmed_end_accepts_late_pedreas_without_reopening_or_certifying(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output, staged = Path(temporary) / "out", Path(temporary) / "in"
+            current = deepcopy(full_christmas_draw())
+            for file in (NAVIDAD.status_file, NAVIDAD.summary_file):
+                current[file]["status"] = 1
+            current[NAVIDAD.numbers_file]["status"] = "1"
+            current[NAVIDAD.current_status_file] = current_status_payload(NAVIDAD, 1)
+            del current[NAVIDAD.numbers_file]["7001"]
+            write_payloads(output, current)
+            with patch("lottery_pipeline._madrid_now", return_value=draw_time(NAVIDAD)):
+                promote(NAVIDAD, output, 2, 2026, officially_verified=False)
+            self.assertEqual(inspect(NAVIDAD, output)["status"], 2)
+            self.assertEqual(json.loads((output / NAVIDAD.summary_file).read_text())["pendingPedreas"], 1)
+            with self.assertRaisesRegex(PipelineError, "prize fund"):
+                promote(NAVIDAD, output, 4, 2026, officially_verified=True)
+            write_payloads(staged, current)
+            self.assertFalse(publish(NAVIDAD, staged, output, 2026, now=draw_time(NAVIDAD)))
+            write_payloads(staged, full_christmas_draw())
+            self.assertTrue(publish(NAVIDAD, staged, output, 2026, now=draw_time(NAVIDAD)))
+            self.assertNotIn("pendingPedreas", json.loads((output / NAVIDAD.summary_file).read_text()))
 
     def test_current_status_contract_is_validated_exactly(self):
         payloads = candidate(NAVIDAD, {"numero1": 12345}, {"12345": "4000000"})

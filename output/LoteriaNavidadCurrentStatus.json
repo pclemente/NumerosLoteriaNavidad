@@ -1,8 +1,8 @@
 {
   "year": 2026,
-  "status": 1,
-  "state": "in_progress",
-  "message": "El sorteo está en curso.",
+  "status": 2,
+  "state": "completed_pending_verification",
+  "message": "El sorteo ha finalizado.",
   "drawDate": "2026-12-22T09:00:00+01:00",
   "timezone": "Europe/Madrid",
   "error": 0

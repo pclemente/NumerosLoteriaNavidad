@@ -1,6 +1,6 @@
 {
-  "timestamp": 1797946485,
-  "status": 1,
+  "timestamp": 1797946910,
+  "status": 2,
   "year": 2026,
   "numero1": 11076,
   "numero2": 41078,
@@ -21,5 +21,6 @@
   "urlAudio": "",
   "error": 0,
   "correctedAt": 1797946485,
-  "prizeTotal": 13997000
+  "prizeTotal": 13997000,
+  "pendingPedreas": 3
 }
