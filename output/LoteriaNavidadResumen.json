@@ -1,6 +1,6 @@
 {
-  "timestamp": 1797947884,
-  "status": 2,
+  "timestamp": 1797951765,
+  "status": 4,
   "year": 2026,
   "numero1": 11076,
   "numero2": 41078,
@@ -20,7 +20,8 @@
   "listaPDF": "",
   "urlAudio": "",
   "error": 0,
-  "pendingPedreas": 3,
-  "correctedAt": 1797946485,
-  "prizeTotal": 13997000
+  "correctedAt": 1797951765,
+  "prizeTotal": 14000000,
+  "verificationMethod": "draw_tables",
+  "sourceUrl": "https://www.loteriasyapuestas.es/es/loteria-nacional/tablas-y-alambres.provisional"
 }

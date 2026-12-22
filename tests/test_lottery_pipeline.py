@@ -183,9 +183,13 @@ class PipelineTests(unittest.TestCase):
                     )
                 else:
                     self.assertEqual(historical["year"], config.year)
+                    summary = json.loads((OUTPUT_DIR / config.summary_file).read_text(encoding="utf-8"))
                     self.assertEqual(
                         payload,
-                        current_status_payload(config, historical["status"]),
+                        current_status_payload(
+                            config, historical["status"],
+                            via_draw_tables=summary.get("verificationMethod") == "draw_tables",
+                        ),
                     )
 
     def test_not_started_payloads_have_exact_draw_timestamps(self):
@@ -609,6 +613,25 @@ warnings.warn("Unverified HTTPS request is being made to host 'example.com'.", I
             write_payloads(staged, full_christmas_draw())
             self.assertTrue(publish(NAVIDAD, staged, output, 2026, now=draw_time(NAVIDAD)))
             self.assertNotIn("pendingPedreas", json.loads((output / NAVIDAD.summary_file).read_text()))
+
+    def test_cross_checked_draw_is_not_replaced_by_a_later_rtve_poll(self):
+        data = deepcopy(full_christmas_draw())
+        data[NAVIDAD.summary_file].update(status=4, verificationMethod="draw_tables")
+        data[NAVIDAD.numbers_file]["status"] = "4"
+        current = current_status_payload(NAVIDAD, 4, via_draw_tables=True)
+        data[NAVIDAD.status_file].update(status=4, message=current["message"])
+        data[NAVIDAD.current_status_file] = current
+        validate_payloads(NAVIDAD, data, 2026, require_explicit_year=True, strict_final=True)
+        self.assertEqual(current["state"], "results_cross_checked")
+        with tempfile.TemporaryDirectory() as temp:
+            live, staged = Path(temp) / "live", Path(temp) / "staged"
+            write_payloads(live, data)
+            write_payloads(staged, full_christmas_draw())
+            self.assertFalse(publish(NAVIDAD, staged, live, 2026, now=draw_time(NAVIDAD)))
+            self.assertEqual(json.loads((live / NAVIDAD.current_status_file).read_text()), current)
+        data[NAVIDAD.current_status_file] = current_status_payload(NAVIDAD, 4)
+        with self.assertRaisesRegex(PipelineError, "CurrentStatus"):
+            validate_payloads(NAVIDAD, data, 2026, require_explicit_year=True)
 
     def test_current_status_contract_is_validated_exactly(self):
         payloads = candidate(NAVIDAD, {"numero1": 12345}, {"12345": "4000000"})

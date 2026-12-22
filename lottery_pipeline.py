@@ -214,12 +214,19 @@ CURRENT_STATUS_DETAILS = {
 }
 
 
-def current_status_payload(config: DrawConfig, status: int) -> dict[str, Any]:
+def current_status_payload(
+    config: DrawConfig, status: int, *, via_draw_tables: bool = False
+) -> dict[str, Any]:
     """Return the public status contract for the configured season."""
     try:
         state, message = CURRENT_STATUS_DETAILS[status]
     except KeyError as error:
         raise PipelineError(f"unknown lottery status {status}") from error
+    if via_draw_tables:
+        if config.key != "navidad" or status != 4:
+            raise PipelineError("draw table verification requires a completed Navidad result")
+        state = "results_cross_checked"
+        message = "Sorteo finalizado. Premios contrastados con las extracciones de SELAE."
     return {
         "year": config.year,
         "status": status,
@@ -697,8 +704,10 @@ def _validate_current_status(
     config: DrawConfig,
     payload: dict[str, Any],
     status: int,
+    *,
+    via_draw_tables: bool = False,
 ) -> None:
-    expected = current_status_payload(config, status)
+    expected = current_status_payload(config, status, via_draw_tables=via_draw_tables)
     if set(payload) != set(expected):
         missing = sorted(set(expected) - set(payload))
         extra = sorted(set(payload) - set(expected))
@@ -751,13 +760,16 @@ def validate_payloads(
     status = statuses.pop()
     if status not in {0, 1, 2, 3, 4}:
         raise PipelineError(f"unknown lottery status {status}")
-    if "message" in status_payload and status_payload["message"] != current_status_payload(config, status)["message"]:
+    via_draw_tables = summary.get("verificationMethod") == "draw_tables"
+    expected = current_status_payload(config, status, via_draw_tables=via_draw_tables)
+    if "message" in status_payload and status_payload["message"] != expected["message"]:
         raise PipelineError("status message differs from CurrentStatus")
     if config.current_status_file in payloads:
         _validate_current_status(
             config,
             payloads[config.current_status_file],
             status,
+            via_draw_tables=via_draw_tables,
         )
     for filename, payload in payloads.items():
         if "error" in payload and _integer(payload["error"], f"{filename}.error") != 0:
@@ -1020,7 +1032,10 @@ def publish(
                 candidate[config.status_file].get("status"), "candidate status"
             )
             if current_status >= 3 and candidate_status <= 2:
-                expected_current_status = current_status_payload(config, current_status)
+                expected_current_status = current_status_payload(
+                    config, current_status,
+                    via_draw_tables=current[config.summary_file].get("verificationMethod") == "draw_tables",
+                )
                 if current.get(config.current_status_file) != expected_current_status:
                     write_payloads(
                         output_dir,
