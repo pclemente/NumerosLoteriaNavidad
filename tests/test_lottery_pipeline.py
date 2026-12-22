@@ -669,6 +669,28 @@ warnings.warn("Unverified HTTPS request is being made to host 'example.com'.", I
             with self.assertRaisesRegex(PipelineError, "retracts or reduces"):
                 publish(NAVIDAD, staged, output, 2026, now=draw_time(NAVIDAD))
 
+    def test_reviewed_correction_survives_later_updates_without_timestamp_churn(self):
+        values = dict(zip(NAVIDAD.summary_keys, range(10000, 10013)))
+        prizes = major_prizes(NAVIDAD, values)
+        current = candidate(NAVIDAD, values, prizes, hour=10)
+        corrected = current[NAVIDAD.summary_file]["timestamp"]
+        total = sum(map(int, prizes.values()))
+        current[NAVIDAD.summary_file].update(correctedAt=corrected, prizeTotal=total)
+        with tempfile.TemporaryDirectory() as temporary:
+            output, staged = Path(temporary) / "out", Path(temporary) / "in"
+            write_payloads(output, current)
+            write_payloads(staged, candidate(NAVIDAD, values, prizes, hour=11))
+            self.assertFalse(publish(NAVIDAD, staged, output, 2026, now=draw_time(NAVIDAD)))
+            prizes["23456"] = "1000"
+            write_payloads(staged, candidate(NAVIDAD, values, prizes, hour=12))
+            self.assertTrue(publish(NAVIDAD, staged, output, 2026, now=draw_time(NAVIDAD)))
+            latest = json.loads((output / NAVIDAD.summary_file).read_text())
+            self.assertEqual(latest["correctedAt"], corrected)
+            self.assertEqual(latest["prizeTotal"], total + 1000)
+            current[NAVIDAD.summary_file]["prizeTotal"] = total + 1000
+            with self.assertRaisesRegex(PipelineError, "correction metadata"):
+                validate_payloads(NAVIDAD, current, 2026, require_explicit_year=True)
+
     def test_same_year_accumulated_prize_amount_can_increase(self):
         first = candidate(NAVIDAD, {"numero1": 12345}, {"12345": "4000000"})
         increased = candidate(NAVIDAD, {"numero1": 12345, "numero4": 12347},

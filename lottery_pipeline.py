@@ -62,6 +62,10 @@ class PublicationMismatch(PipelineError):
     """Pages has not published the matching checkout yet."""
 
 
+class PrizeCorrection(PipelineError):
+    """An already published prize is missing or smaller in the new data."""
+
+
 @dataclass(frozen=True)
 class SummaryGroup:
     css_class: str
@@ -784,6 +788,12 @@ def validate_payloads(
         _validate_final_coverage(config, summary_values, prizes)
     if config.key == "navidad" and (require_explicit_year or strict_final):
         _validate_christmas_prizes(summary_values, prizes, status)
+        if "correctedAt" in summary or "prizeTotal" in summary:
+            corrected = _integer(summary.get("correctedAt"), "correction timestamp")
+            if (drawn_count != len(summary_values)
+                    or not config.draw_datetime.timestamp() <= corrected <= summary["timestamp"]
+                    or summary.get("prizeTotal") != sum(prizes.values())):
+                raise PipelineError("inconsistent Navidad correction metadata")
 
     return {"year": expected_year, "status": status, "summary": drawn_count, "numbers": len(prizes)}
 
@@ -910,7 +920,10 @@ def _ensure_monotonic(
     for number, amount in current_prizes.items():
         candidate_amount = candidate_prizes.get(number)
         if candidate_amount is None or candidate_amount < amount:
-            raise PipelineError(f"candidate retracts or reduces awarded number {int(number):05d}")
+            raise PrizeCorrection(
+                f"candidate retracts or reduces awarded number {int(number):05d}"
+                f" from {amount} to {candidate_amount or 0} EUR per series"
+            )
 
     current_summary = _summary_values(config, current[config.summary_file])
     candidate_summary = _summary_values(config, candidate[config.summary_file])
@@ -979,6 +992,14 @@ def publish(
                 return False
             if config.key == "navidad":
                 _preserve_prize_order(config, current[config.summary_file], candidate[config.summary_file])
+                # A device can miss the edition that first carried a reviewed
+                # correction. Keep its date through all later live updates.
+                corrected_at = current[config.summary_file].get("correctedAt")
+                if corrected_at is not None:
+                    candidate[config.summary_file]["correctedAt"] = corrected_at
+                    candidate[config.summary_file]["prizeTotal"] = sum(
+                        _prizes(config, candidate[config.numbers_file]).values()
+                    )
             _ensure_monotonic(config, current, candidate)
             if _semantic_payloads(config, current) == _semantic_payloads(config, candidate):
                 return False
@@ -1007,7 +1028,16 @@ def update(config: DrawConfig, output_dir: Path, confirm_year: int) -> bool:
                 raise
             print("waiting for first awards; published files preserved")
             return False
-        return publish(config, candidate_dir, output_dir, confirm_year)
+        try:
+            return publish(config, candidate_dir, output_dir, confirm_year)
+        except PrizeCorrection:
+            # Keep the rejected, validated set for comparison outside the public tree.
+            if output_dir == OUTPUT_DIR:
+                candidate = _read_payloads(config, candidate_dir, include_current_status=True)
+                review = ROOT / ".lottery-staging" / f"{config.key}-{config.year}-review"
+                write_payloads(review, candidate)
+                print(f"review required: {review}", file=sys.stderr)
+            raise
 
 
 def inspect(config: DrawConfig, directory: Path) -> dict[str, int]:

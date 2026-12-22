@@ -1,5 +1,5 @@
 {
-  "timestamp": 1797943656,
+  "timestamp": 1797946485,
   "status": 1,
   "year": 2026,
   "numero1": 11076,
@@ -19,5 +19,7 @@
   "fraseListaPDF": "",
   "listaPDF": "",
   "urlAudio": "",
-  "error": 0
+  "error": 0,
+  "correctedAt": 1797946485,
+  "prizeTotal": 13997000
 }
