@@ -396,12 +396,19 @@ def _numbers_urls(config: DrawConfig) -> list[str]:
 
 
 def fetch_source(config: DrawConfig) -> tuple[str, list[tuple[str, str]]]:
-    summary_html = fetch_text(config.source_root)
+    # RTVE's CDN can serve an older range even with Cache-Control: no-cache.
+    # Use the same cache key for the summary and all twenty ranges in this pass.
+    minute = int(time.time() // 60)
+
+    def fetch_current(url: str) -> str:
+        return fetch_text(f"{url}?minute={minute}")
+
+    summary_html = fetch_current(config.source_root)
     # Don't request twenty more pages when the landing page is for a different year.
     parse_summary_html(summary_html, config)
     urls = _numbers_urls(config)
     with ThreadPoolExecutor(max_workers=5) as executor:
-        pages = list(executor.map(fetch_text, urls))
+        pages = list(executor.map(fetch_current, urls))
     return summary_html, list(zip(urls, pages))
 
 
