@@ -76,14 +76,27 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Fetch, validate, and update public files
+        id: refresh
         if: steps.selection.outputs.active == 'true'
-        run: >-
-          python lottery_pipeline.py update
-          "${{ steps.selection.outputs.draw }}"
-          --confirm-year "${{ steps.selection.outputs.year }}"
+        env:
+          DRAW: ${{ steps.selection.outputs.draw }}
+          YEAR: ${{ steps.selection.outputs.year }}
+        run: |
+          python lottery_pipeline.py update "$DRAW" --confirm-year "$YEAR"
+          if ! git diff --quiet -- output/; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          elif python lottery_pipeline.py verify-public "$DRAW"; then
+            echo "No changes. The published files match main."
+          elif [[ "$?" == 3 ]]; then
+            # Recover a failed Pages deployment even if a later scrape is identical.
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            exit 1
+          fi
 
       - name: Revalidate the public endpoints
-        if: steps.selection.outputs.active == 'true'
+        if: steps.refresh.outputs.changed == 'true'
         run: >-
           python lottery_pipeline.py validate
           "${{ steps.selection.outputs.draw }}"
@@ -91,7 +104,7 @@ jobs:
           --expected-year "${{ steps.selection.outputs.year }}"
 
       - name: Commit only the selected public endpoints
-        if: steps.selection.outputs.active == 'true'
+        if: steps.refresh.outputs.changed == 'true'
         env:
           DRAW: ${{ steps.selection.outputs.draw }}
           YEAR: ${{ steps.selection.outputs.year }}
@@ -113,10 +126,6 @@ jobs:
             )
             label="El Niño"
           fi
-          if git diff --quiet -- "${files[@]}"; then
-            echo "RTVE has no new validated results."
-            exit 0
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -- "${files[@]}"
@@ -124,11 +133,11 @@ jobs:
           git push origin HEAD:main
 
       - name: Configure GitHub Pages
-        if: steps.selection.outputs.active == 'true'
+        if: steps.refresh.outputs.deploy == 'true'
         uses: actions/configure-pages@v5
 
       - name: Build clean Pages artifact
-        if: steps.selection.outputs.active == 'true'
+        if: steps.refresh.outputs.deploy == 'true'
         run: |
           mkdir -p _site/output
           cp CNAME _site/CNAME
@@ -136,12 +145,18 @@ jobs:
           rsync -a --exclude='.DS_Store' output/ _site/output/
 
       - name: Upload Pages artifact
-        if: steps.selection.outputs.active == 'true'
+        if: steps.refresh.outputs.deploy == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
       - name: Deploy GitHub Pages
-        if: steps.selection.outputs.active == 'true'
+        if: steps.refresh.outputs.deploy == 'true'
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Verify the four public files used by web and iOS
+        if: steps.refresh.outputs.deploy == 'true'
+        env:
+          DRAW: ${{ steps.selection.outputs.draw }}
+        run: python lottery_pipeline.py verify-public "$DRAW" --attempts 4

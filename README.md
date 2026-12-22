@@ -9,17 +9,21 @@ publica el contenido de `output/` en
 
 La configuración activa está fijada de forma explícita para estos sorteos:
 
-| Sorteo | Año esperado | Inicio (Europe/Madrid) | Histórico publicado hasta que haya resultados nuevos |
+| Sorteo | Año esperado | Inicio (Europe/Madrid) | Datos previos a los primeros premios |
 | --- | ---: | --- | --- |
-| Navidad | 2026 | `2026-12-22T09:00:00+01:00` | Navidad 2025 |
+| Navidad | 2026 | `2026-12-22T09:00:00+01:00` | Lista vacía de 2026, estado 0 |
 | El Niño | 2027 | `2027-01-06T12:00:00+01:00` | El Niño 2026 |
 
-Los dos conjuntos históricos de tres ficheros no se reinician antes del
-sorteo. La aplicación puede seguir mostrando el último resumen completo como
-histórico. Dos endpoints separados describen la temporada configurada y
-devuelven estado `0` durante la pretemporada. El cambio de los datos históricos
-y del estado actual solo ocurre cuando RTVE declara el año esperado y ya
-contiene al menos un premio tanto en el resumen como en el listado de números.
+Antes del sorteo de Navidad los cuatro ficheros de 2026 están en estado
+`0`. El listado solo contiene `status` y `year`, y los trece premios del
+resumen están pendientes. El histórico de Navidad 2025 se conserva en Git.
+El Niño mantiene sus datos de 2026 y anuncia 2027 en `CurrentStatus`.
+
+Los resultados se publican a partir de la hora prevista, cuando RTVE
+declara el año esperado y ofrece datos válidos. En Navidad se publican
+las primeras pedreas aunque no haya salido ningún premio mayor. En ese caso
+los 13 campos del resumen siguen a `-1` y los únicos premios posibles son
+pedreas de 1.000 € por serie (100 € por décimo).
 
 Los endpoints estables son:
 
@@ -54,19 +58,32 @@ limpio; así no depende de que un push hecho por `GITHUB_TOKEN` active otro
 workflow. `deploy-pages.yml` publica los cambios manuales enviados a `main`.
 Ambos artefactos conservan `CNAME` y la ruta `/output/`.
 
+Tras cada despliegue se comprueban las cuatro URL públicas del sorteo por
+HTTPS, el acceso desde el origen de la web (CORS) y el contenido exacto de
+los JSON. Si no hay premios nuevos y la API refleja `main`, el flujo omite el
+commit y el despliegue. Si faltaba publicar un commit anterior, se puede
+volver a desplegar sin duplicarlo.
+
 La publicación falla sin modificar `output/` si ocurre cualquiera de estos
 casos:
 
 - el título o el contenedor `viewLoteriaAAAA` no corresponde al año esperado;
-- falta alguna de las 20 páginas de rangos, falla HTTPS o cambia el HTML;
-- el resumen todavía no tiene premios o el listado está vacío;
+- falta o se repite alguna de las 20 páginas, hay números fuera de su tramo,
+  falla HTTPS o no se reconoce la estructura del sorteo en el HTML;
+- no hay premios válidos o el detalle y los premios mayores son incompatibles;
 - los metadatos no coinciden entre los cuatro JSON;
 - una actualización del mismo año retira o reduce un importe, o cambia un
   número ya publicado en el resumen; los premios acumulados sí pueden aumentar.
 
-El productor asigna estado `1` mientras el resumen está incompleto y estado
-`2` cuando RTVE ya expone todos los premios, y actualiza `CurrentStatus` en la
-misma escritura. Nunca asigna automáticamente los estados oficiales `3` o `4`.
+El productor asigna estado `1` desde el primer premio. En Navidad el estado
+`2` exige los 13 premios mayores y los 14 millones de euros por serie. Se
+comprueban las aproximaciones, centenas, terminaciones, reintegros y
+acumulaciones. Las 1.794 pedreas deben completar el reparto. Estas reglas
+sirven para validar los importes publicados por RTVE y nunca para rellenar
+números ausentes. Si RTVE reordena los cuartos o quintos, se mantienen las
+posiciones ya publicadas. En El Niño el estado `2` requiere el resumen
+completo. Se actualiza `CurrentStatus` junto a los otros tres ficheros.
+Nunca se asignan automáticamente los estados oficiales `3` o `4`.
 Si los datos validados no han cambiado, tampoco actualiza el timestamp ni crea
 un commit. El workflow añade exclusivamente los cuatro JSON del sorteo
 seleccionado.
@@ -99,8 +116,8 @@ python lottery_pipeline.py validate navidad \
 ```
 
 Antes de la hora del sorteo o antes de que RTVE cambie a 2026, el primer
-comando debe fallar por fecha o por año de origen. Ese fallo es la protección
-que mantiene el histórico publicado.
+comando debe fallar por fecha o por año de origen. Esa comprobación impide
+mezclar sorteos o anticipar premios.
 
 Tras revisar los cuatro JSON, una publicación local exige confirmar el año:
 
@@ -121,6 +138,13 @@ python lottery_pipeline.py update navidad --confirm-year 2026
 python lottery_pipeline.py update nino --confirm-year 2027
 ```
 
+Para comprobar qué reciben los clientes, con la copia local sincronizada con
+`main`, se puede ejecutar antes, durante o después del sorteo
+
+```bash
+python lottery_pipeline.py verify-public navidad --attempts 4
+```
+
 Cuando exista lista oficial, primero se contrasta con ella. La promoción exige
 resumen completo, cobertura por terminaciones, mínimo de números y fondo total
 esperado. El estado `4` además requiere una confirmación explícita:
@@ -136,8 +160,7 @@ Estos comandos solo modifican la copia local. Hay que revisar el diff antes de
 hacer commit y push. No se deben copiar resultados de otro año ni publicar
 ceros o `-1` como si fueran resultados futuros.
 
-Los ficheros históricos conservan su año, timestamp y estado hasta que exista
-un sorteo nuevo publicable. El listado heredado de El Niño 2026 omitía el primer
+El listado heredado de El Niño 2026 omitía el primer
 premio `06703` aunque el resumen sí lo contenía. Se reparó únicamente la clave
 canónica `"6703": "2000000"`, contrastada con RTVE y con la
 [lista oficial de SELAE del 6 de enero de 2026](https://www.loteriasyapuestas.es/f/loterias/documentos/Loter%C3%ADa%20Nacional/listas%20de%20premios/SM_LISTAOFICIAL.A2026.S002.pdf); el

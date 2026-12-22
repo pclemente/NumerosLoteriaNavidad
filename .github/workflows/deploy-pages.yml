@@ -23,6 +23,9 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A scheduled publication may have advanced main while this job waited.
+          ref: main
 
       - uses: actions/setup-python@v5
         with:
@@ -50,3 +53,8 @@ jobs:
       - name: Deploy GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Verify public data and browser access
+        run: |
+          python lottery_pipeline.py verify-public navidad --attempts 4
+          python lottery_pipeline.py verify-public nino --attempts 4

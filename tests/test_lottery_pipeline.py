@@ -1,25 +1,36 @@
 import json
 import tempfile
 import unittest
+from copy import deepcopy
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import requests
 
 from lottery_pipeline import (
     MADRID,
     NAVIDAD,
     NINO,
     OUTPUT_DIR,
+    PUBLIC_BASE,
     PipelineError,
+    WEB_ORIGIN,
+    _numbers_urls,
     build_candidate,
     current_status_payload,
+    fetch_text,
     inspect,
     parse_numbers_html,
     parse_summary_html,
     promote,
     publish,
     scheduled_draw,
+    stage,
+    update,
     validate_payloads,
+    verify_public,
     write_payloads,
 )
 
@@ -51,8 +62,11 @@ def numbers_html(config, prizes):
 
 
 def pages(config, prizes):
-    html = numbers_html(config, prizes)
-    return [(f"page-{index}", html) for index in range(20)]
+    by_range = [{} for _ in range(20)]
+    for number, prize in prizes.items():
+        by_range[int(number) // 5000][number] = prize
+    return [(url, numbers_html(config, entries))
+            for url, entries in zip(_numbers_urls(config), by_range)]
 
 
 def candidate(config, values, prizes, hour=12):
@@ -72,6 +86,30 @@ def draw_time(config, hour=12):
 def major_prizes(config, values):
     minimums = dict(config.minimum_major_prizes)
     return {str(value): str(minimums[key]) for key, value in values.items()}
+
+
+@lru_cache(maxsize=1)
+def full_christmas_draw():
+    # Synthetic fixture, including wrap-around approximation, overlapping
+    # endings, refunds on other major prizes, and accumulated pedreas.
+    winners = [0, 2020, 3020, 4001, 4002, *range(6050, 6058)]
+    values = dict(zip(NAVIDAD.summary_keys, winners))
+    prizes = major_prizes(NAVIDAD, values)
+    for n in range(100_000):
+        amount = int(prizes.get(str(n), 0))
+        amount += 1000 * (7000 <= n < 8794)
+        amount += 200 * (n != 0 and n % 10 == 0)
+        amount += 1000 * sum(n != w and n // 100 == w // 100 for w in winners[:5])
+        amount += 1000 * sum(n != w and n % 100 == w % 100 for w in winners[:3])
+        if n in (99999, 1):
+            amount += 20_000
+        if n in (2019, 2021):
+            amount += 12_500
+        if n in (3019, 3021):
+            amount += 9_600
+        if amount:
+            prizes[str(n)] = str(amount)
+    return candidate(NAVIDAD, values, prizes)
 
 
 class PipelineTests(unittest.TestCase):
@@ -224,6 +262,175 @@ class PipelineTests(unittest.TestCase):
     def test_empty_future_results_never_become_a_candidate(self):
         with self.assertRaisesRegex(PipelineError, "no drawn summary prizes"):
             candidate(NAVIDAD, {}, {"12345": "4000000"})
+        with self.assertRaisesRegex(PipelineError, "no awards yet"):
+            candidate(NAVIDAD, {}, {})
+
+    def test_only_pedreas_can_precede_first_major(self):
+        payloads = candidate(NAVIDAD, {}, {"00000": "1000", "98765": "1000"})
+        self.assertEqual(payloads[NAVIDAD.numbers_file]["0"], "1000")
+        self.assertEqual(payloads[NAVIDAD.current_status_file], current_status_payload(NAVIDAD, 1))
+        self.assertTrue(all(payloads[NAVIDAD.summary_file][k] == -1 for k in NAVIDAD.summary_keys))
+        for prizes in ({"12345": "200"}, {"99999": "1000", "12345": "2000"}):
+            with self.assertRaisesRegex(PipelineError, "pedreas"):
+                candidate(NAVIDAD, {}, prizes)
+
+    def test_pending_placeholders_are_not_drawn_numbers(self):
+        parsed = parse_summary_html(summary_html(NAVIDAD, {
+            "numero1": "-1", "numero2": "-----", "numero3": "00.000",
+        }), NAVIDAD)
+        self.assertEqual([parsed[key] for key in NAVIDAD.summary_keys[:3]], [-1, -1, 0])
+        with self.assertRaisesRegex(PipelineError, "invalid prize number"):
+            parse_summary_html(summary_html(NAVIDAD, {"numero1": "1º Premio"}), NAVIDAD)
+
+    def test_bad_ranges_and_out_of_sync_draws_fail_closed(self):
+        html = summary_html(NAVIDAD, {"numero6": "00123"})
+        ranges = pages(NAVIDAD, {"123": "60000"})
+        for bad_ranges, message in [
+            (ranges[:-1], "missing number-range"),
+            (ranges[:-1] + ranges[:1], "repeated number-range"),
+            ([(ranges[0][0], numbers_html(NAVIDAD, {"5000": "1000"}))] + ranges[1:], "outside its range"),
+        ]:
+            with self.subTest(message=message), self.assertRaisesRegex(PipelineError, message):
+                build_candidate(NAVIDAD, html, bad_ranges, now=draw_time(NAVIDAD))
+        with self.assertRaisesRegex(PipelineError, "duplicate"):
+            candidate(NAVIDAD, {"numero6": 123, "numero7": 123}, {"123": "60000"})
+        with self.assertRaisesRegex(PipelineError, "unexpected Navidad prize"):
+            candidate(NAVIDAD, {"numero6": 123}, {"123": "60000", "9999": "4000000"})
+
+    def test_retry_transient_errors_but_not_bad_certificates(self):
+        url = NAVIDAD.source_root
+        success = Mock(status_code=200, text="html", url=url)
+        with patch("lottery_pipeline.requests.get", side_effect=[
+            requests.Timeout(), Mock(status_code=503), success
+        ]) as get, patch("lottery_pipeline.time.sleep"):
+            self.assertEqual(fetch_text(url), "html")
+            self.assertEqual(get.call_count, 3)
+        with patch("lottery_pipeline.requests.get", side_effect=requests.exceptions.SSLError) as get:
+            with self.assertRaises(requests.exceptions.SSLError):
+                fetch_text(url)
+            self.assertEqual(get.call_count, 1)
+
+    def test_stage_never_fetches_before_draw(self):
+        with patch("lottery_pipeline.fetch_source") as fetch, patch(
+            "lottery_pipeline._madrid_now", return_value=draw_time(NAVIDAD, 8)
+        ), tempfile.TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(PipelineError, "has not reached"):
+                stage(NAVIDAD, Path(temp))
+            fetch.assert_not_called()
+
+    def test_wait_for_first_award_and_reject_empty_regression(self):
+        historical = candidate(NAVIDAD, {"numero6": 777}, {"777": "60000"})
+        year_ago = datetime(2025, 12, 22, 10, tzinfo=MADRID)
+        for filename in NAVIDAD.filenames:
+            del historical[filename]["year"]
+        historical[NAVIDAD.summary_file]["timestamp"] = int(year_ago.timestamp())
+        historical[NAVIDAD.current_status_file] = current_status_payload(NAVIDAD, 0)
+        empty = summary_html(NAVIDAD, {}), pages(NAVIDAD, {})
+        first = summary_html(NAVIDAD, {}), pages(NAVIDAD, {"5": "1000"})
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "lottery_pipeline._madrid_now", return_value=draw_time(NAVIDAD, 9)
+        ), patch("lottery_pipeline.fetch_source", side_effect=[empty, first, empty]):
+            output = Path(temp)
+            write_payloads(output, historical)
+            self.assertFalse(update(NAVIDAD, output, 2026))
+            self.assertEqual(inspect(NAVIDAD, output)["year"], 2025)
+            self.assertTrue(update(NAVIDAD, output, 2026))
+            self.assertEqual(inspect(NAVIDAD, output), {
+                "year": 2026, "status": 1, "summary": 0, "numbers": 1,
+            })
+            with self.assertRaisesRegex(PipelineError, "no awards yet"):
+                update(NAVIDAD, output, 2026)
+            self.assertEqual(inspect(NAVIDAD, output)["numbers"], 1)
+
+    def test_empty_current_draw_can_wait_and_receive_first_pedrea(self):
+        before = draw_time(NAVIDAD, 8)
+        pending = {
+            NAVIDAD.numbers_file: {"status": "0", "year": "2026"},
+            NAVIDAD.summary_file: {
+                "year": 2026, "status": 0, "timestamp": int(before.timestamp()),
+                **{key: -1 for key in NAVIDAD.summary_keys},
+            },
+            NAVIDAD.status_file: {"year": 2026, "status": 0, "error": 0},
+            NAVIDAD.current_status_file: current_status_payload(NAVIDAD, 0),
+        }
+        self.assertEqual(
+            validate_payloads(NAVIDAD, pending, 2026, require_explicit_year=True),
+            {"year": 2026, "status": 0, "summary": 0, "numbers": 0},
+        )
+        empty = summary_html(NAVIDAD, {}), pages(NAVIDAD, {})
+        first = summary_html(NAVIDAD, {}), pages(NAVIDAD, {"88888": "1000"})
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "lottery_pipeline._madrid_now", return_value=draw_time(NAVIDAD, 9)
+        ), patch("lottery_pipeline.fetch_source", side_effect=[empty, first, first]):
+            output = Path(temp)
+            write_payloads(output, pending)
+            self.assertFalse(update(NAVIDAD, output, 2026))
+            self.assertEqual(inspect(NAVIDAD, output)["status"], 0)
+            self.assertTrue(update(NAVIDAD, output, 2026))
+            self.assertEqual(inspect(NAVIDAD, output)["numbers"], 1)
+            self.assertFalse(update(NAVIDAD, output, 2026))
+            self.assertEqual(inspect(NAVIDAD, output)["status"], 1)
+
+    def test_fifths_keep_slots_when_the_source_reorders(self):
+        old = candidate(NAVIDAD, {"numero6": 90000}, {"90000": "60000"}, hour=10)
+        new = candidate(NAVIDAD, {"numero6": 23, "numero7": 90000},
+                        {"23": "60000", "90000": "60000"}, hour=11)
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "output"
+            staged = Path(temp) / "staged"
+            write_payloads(output, old)
+            write_payloads(staged, new)
+            self.assertTrue(publish(NAVIDAD, staged, output, 2026, now=draw_time(NAVIDAD)))
+            updated = json.loads((output / NAVIDAD.summary_file).read_text())
+            self.assertEqual((updated["numero6"], updated["numero7"]), (90000, 23))
+            self.assertFalse(publish(NAVIDAD, staged, output, 2026, now=draw_time(NAVIDAD)))
+
+    def test_current_publication_requires_matching_client_types_and_draw_time(self):
+        for filename, field, value, error in [
+            (NAVIDAD.numbers_file, "123", 60000, "strings"),
+            (NAVIDAD.status_file, "year", "2026", "integers"),
+            (NAVIDAD.summary_file, "timestamp", int(draw_time(NAVIDAD, 8).timestamp()), "precedes"),
+        ]:
+            with self.subTest(field=field), self.assertRaisesRegex(PipelineError, error):
+                payloads = candidate(NAVIDAD, {"numero6": 123}, {"123": "60000"})
+                payloads[filename][field] = value
+                validate_payloads(NAVIDAD, payloads, 2026, require_explicit_year=True)
+
+    def test_public_check_accepts_pre_draw_history_and_uses_real_client_urls(self):
+        def serve(url, **options):
+            self.assertEqual(options["headers"]["Origin"], WEB_ORIGIN)
+            self.assertFalse(options["allow_redirects"])
+            filename = url.removeprefix(PUBLIC_BASE)
+            self.assertIn(filename, NAVIDAD.publication_filenames)
+            return Mock(status_code=200, content=(OUTPUT_DIR / filename).read_bytes(),
+                        headers={"Access-Control-Allow-Origin": "*"})
+
+        with patch("lottery_pipeline.requests.get", side_effect=serve) as get:
+            verify_public(NAVIDAD, OUTPUT_DIR)
+            self.assertEqual(get.call_count, 4)
+
+    def test_public_check_rejects_stale_data_bad_origin_and_http_failures(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            write_payloads(directory, candidate(NAVIDAD, {}, {"10": "1000"}))
+
+            def serve(url, **options):
+                filename = url.removeprefix(PUBLIC_BASE)
+                response = Mock(status_code=200, content=(directory / filename).read_bytes(),
+                                headers={"Access-Control-Allow-Origin": WEB_ORIGIN})
+                if filename == NAVIDAD.numbers_file:
+                    setattr(response, field, value)
+                return response
+
+            for field, value, message in [
+                ("content", b"{}", "live content differs"),
+                ("headers", {}, "CORS"),
+                ("status_code", 404, "HTTP status 404"),
+            ]:
+                with self.subTest(message=message), patch(
+                    "lottery_pipeline.requests.get", side_effect=serve
+                ), self.assertRaisesRegex(PipelineError, message):
+                    verify_public(NAVIDAD, directory)
 
     def test_candidate_is_rejected_before_the_draw_date(self):
         with self.assertRaisesRegex(PipelineError, "has not reached its draw date"):
@@ -243,16 +450,25 @@ class PipelineTests(unittest.TestCase):
                 now=datetime(2026, 12, 22, 8, 59, tzinfo=MADRID),
             )
 
-    def test_complete_summary_uses_status_two_not_verified_status_four(self):
+    def test_complete_summary_does_not_end_an_incomplete_draw(self):
         values = {key: index for index, key in enumerate(NAVIDAD.summary_keys, start=10001)}
         prizes = major_prizes(NAVIDAD, values)
         payloads = candidate(NAVIDAD, values, prizes)
+        self.assertEqual(payloads[NAVIDAD.status_file]["status"], 1)
+
+    def test_complete_draw_uses_status_two_and_validates_distribution(self):
+        payloads = deepcopy(full_christmas_draw())
         self.assertEqual(payloads[NAVIDAD.status_file]["status"], 2)
         self.assertEqual(payloads[NAVIDAD.numbers_file]["status"], "2")
         self.assertEqual(
             payloads[NAVIDAD.current_status_file],
             current_status_payload(NAVIDAD, 2),
         )
+        validate_payloads(NAVIDAD, payloads, 2026, require_explicit_year=True, strict_final=True)
+        payloads[NAVIDAD.numbers_file]["1"] = "20000"
+        payloads[NAVIDAD.numbers_file]["7001"] = "2000"
+        with self.assertRaisesRegex(PipelineError, "unexpected final amount"):
+            validate_payloads(NAVIDAD, payloads, 2026, require_explicit_year=True, strict_final=True)
 
     def test_current_status_contract_is_validated_exactly(self):
         payloads = candidate(NAVIDAD, {"numero1": 12345}, {"12345": "4000000"})
@@ -266,12 +482,11 @@ class PipelineTests(unittest.TestCase):
             )
 
     def test_promotion_updates_current_status_with_the_legacy_triplet(self):
-        values = {key: index for index, key in enumerate(NAVIDAD.summary_keys, start=10001)}
-        payloads = candidate(NAVIDAD, values, major_prizes(NAVIDAD, values))
+        payloads = full_christmas_draw()
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             write_payloads(directory, payloads)
-            with patch("lottery_pipeline._validate_final_coverage"):
+            with self.subTest("official list"):
                 promote(NAVIDAD, directory, 3, 2026, officially_verified=False)
                 promoted = json.loads(
                     (directory / NAVIDAD.current_status_file).read_text(encoding="utf-8")
@@ -355,7 +570,8 @@ class PipelineTests(unittest.TestCase):
 
     def test_same_year_accumulated_prize_amount_can_increase(self):
         first = candidate(NAVIDAD, {"numero1": 12345}, {"12345": "4000000"})
-        increased = candidate(NAVIDAD, {"numero1": 12345}, {"12345": "4001000"})
+        increased = candidate(NAVIDAD, {"numero1": 12345, "numero4": 12347},
+                              {"12345": "4001000", "12347": "201000"})
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             staged = root / "staged"
@@ -367,6 +583,26 @@ class PipelineTests(unittest.TestCase):
             )
             numbers = json.loads((output / NAVIDAD.numbers_file).read_text())
             self.assertEqual(numbers["12345"], "4001000")
+
+    def test_stale_refunds_and_impossible_winners_are_rejected(self):
+        for prizes in [
+            {"23456": "60000", "27": "200"},
+            {"23456": "60000", "27": "1200"},
+            {"23456": "4000000"},
+        ]:
+            with self.subTest(prizes=prizes), self.assertRaisesRegex(PipelineError, "unexpected Navidad"):
+                candidate(NAVIDAD, {"numero6": 23456}, prizes)
+        candidate(NAVIDAD, {"numero1": 12347}, {"12347": "4000000", "27": "1200"})
+
+    def test_reported_provisional_increase_cannot_be_promoted_as_a_pedrea(self):
+        provisional = candidate(NAVIDAD, {"numero2": 70048}, {"70048": "1251000"})
+        self.assertEqual(provisional[NAVIDAD.status_file]["status"], 1)
+        payloads = deepcopy(full_christmas_draw())
+        numbers = payloads[NAVIDAD.numbers_file]
+        numbers["2020"] = str(int(numbers["2020"]) + 1000)
+        del numbers["7001"]
+        with self.assertRaisesRegex(PipelineError, "unexpected final amount"):
+            validate_payloads(NAVIDAD, payloads, 2026, require_explicit_year=True)
 
     def test_unchanged_source_does_not_churn_timestamp(self):
         first = candidate(NAVIDAD, {"numero1": 12345}, {"12345": "4000000"}, hour=10)
@@ -395,7 +631,7 @@ class PipelineTests(unittest.TestCase):
             root = Path(temporary)
             staged = root / "staged"
             write_payloads(staged, payloads)
-            with self.assertRaisesRegex(PipelineError, "fewer than 10,000"):
+            with self.assertRaisesRegex(PipelineError, "prize fund|fewer than 10,000"):
                 publish(
                     NAVIDAD,
                     staged,

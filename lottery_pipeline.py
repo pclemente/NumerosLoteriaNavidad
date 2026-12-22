@@ -9,6 +9,8 @@ import os
 import re
 import sys
 import tempfile
+import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -35,11 +37,21 @@ MADRID = ZoneInfo("Europe/Madrid")
 ROOT = Path(__file__).resolve().parent
 OUTPUT_DIR = ROOT / "output"
 USER_AGENT = "NumerosLoteriaNavidad/2026 (+https://github.com/pclemente/NumerosLoteriaNavidad)"
+PUBLIC_BASE = "https://api-loteria.pabloclementeperez.com/output/"
+WEB_ORIGIN = "https://loterianavidad.pabloclementeperez.com"
 YEAR_PATTERN = re.compile(r"\b20\d{2}\b")
 
 
 class PipelineError(RuntimeError):
     """A source or candidate failed a publication safety check."""
+
+
+class NoResultsYet(PipelineError):
+    """A valid current draw is still waiting for its first award."""
+
+
+class PublicationMismatch(PipelineError):
+    """Pages has not published the matching checkout yet."""
 
 
 @dataclass(frozen=True)
@@ -245,13 +257,10 @@ def _require_title_year(
 
 
 def _number_text(value: str, width: int, label: str) -> int:
-    digits = re.sub(r"\D", "", value)
-    if not digits:
-        raise PipelineError(f"{label}: empty prize number")
-    number = int(digits)
-    if number < 0 or number >= 10**width:
-        raise PipelineError(f"{label}: prize number {number} does not fit {width} digits")
-    return number
+    digits = re.sub(r"[.\s]", "", value)
+    if not digits.isascii() or not digits.isdigit() or len(digits) > width:
+        raise PipelineError(f"{label}: invalid prize number {value!r}")
+    return int(digits)
 
 
 def parse_summary_html(html: str, config: DrawConfig) -> dict[str, int]:
@@ -271,12 +280,17 @@ def parse_summary_html(html: str, config: DrawConfig) -> dict[str, int]:
         )
 
     summary = {key: -1 for key in config.summary_keys}
+    groups_found = 0
     for group in config.groups:
         item = container.find("li", class_=group.css_class)
         if item is None:
             continue
+        groups_found += 1
         values = [span.get_text(" ", strip=True) for span in item.find_all("span")]
-        populated = [value for value in values if value]
+        populated = [
+            value for value in values
+            if value and not re.fullmatch(r"-1|[-–—·\s]+", value)
+        ]
         if len(populated) > len(group.keys):
             raise PipelineError(
                 f"summary: {group.css_class} has {len(populated)} values; "
@@ -284,6 +298,8 @@ def parse_summary_html(html: str, config: DrawConfig) -> dict[str, int]:
             )
         for key, value in zip(group.keys, populated):
             summary[key] = _number_text(value, group.width, f"summary {key}")
+    if not groups_found:
+        raise PipelineError("summary: no recognized prize groups")
     return summary
 
 
@@ -311,8 +327,8 @@ def parse_numbers_html(html: str, config: DrawConfig, source: str = "numbers") -
     prizes: dict[str, str] = {}
     for row in table.find_all("tr"):
         cells = row.find_all("td", recursive=False)
-        number_node = row.select_one(".n") if row.get("class") else None
-        amount_node = row.select_one(".p") if row.get("class") else None
+        number_node = row.select_one(".n") if len(cells) == 1 or row.get("class") else None
+        amount_node = row.select_one(".p") if len(cells) == 1 or row.get("class") else None
         if number_node is not None and amount_node is not None:
             # Main-prize rows use one colspan cell (for example 06.703 as
             # ``tr.p1``), so they must be parsed before the ordinary 3-cell
@@ -342,12 +358,22 @@ def parse_numbers_html(html: str, config: DrawConfig, source: str = "numbers") -
 def fetch_text(url: str) -> str:
     if urlparse(url).scheme != "https":
         raise PipelineError(f"refusing non-HTTPS source: {url}")
-    response = requests.get(
-        url,
-        headers={"User-Agent": USER_AGENT, "Accept": "text/html"},
-        timeout=(10, 45),
-    )
-    response.raise_for_status()
+    for attempt in range(3):
+        try:
+            response = requests.get(
+                url,
+                headers={"User-Agent": USER_AGENT, "Accept": "text/html", "Cache-Control": "no-cache"},
+                timeout=(8, 25),
+            )
+            if response.status_code not in {408, 429, 500, 502, 503, 504} or attempt == 2:
+                response.raise_for_status()
+                break
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == 2:
+                raise
+        time.sleep(2 ** attempt)
     if urlparse(response.url).scheme != "https":
         raise PipelineError(f"source redirected away from HTTPS: {response.url}")
     return response.text
@@ -362,6 +388,8 @@ def _numbers_urls(config: DrawConfig) -> list[str]:
 
 def fetch_source(config: DrawConfig) -> tuple[str, list[tuple[str, str]]]:
     summary_html = fetch_text(config.source_root)
+    # Don't request twenty more pages when the landing page is for a different year.
+    parse_summary_html(summary_html, config)
     urls = _numbers_urls(config)
     with ThreadPoolExecutor(max_workers=5) as executor:
         pages = list(executor.map(fetch_text, urls))
@@ -397,24 +425,28 @@ def build_candidate(
 
     parsed_summary = parse_summary_html(summary_html, config)
     drawn_count = sum(value >= 0 for value in parsed_summary.values())
-    if drawn_count == 0:
-        raise PipelineError("source has no drawn summary prizes; preserving published history")
-
     prizes: dict[str, str] = {}
-    page_count = 0
+    pending_ranges = dict(zip(_numbers_urls(config), range(0, 100_000, 5000)))
     for source, html in number_pages:
-        page_count += 1
+        if source not in pending_ranges:
+            raise PipelineError(f"unexpected or repeated number-range page: {source}")
+        start = pending_ranges.pop(source)
         for number, amount in parse_numbers_html(html, config, source).items():
-            previous = prizes.get(number)
-            if previous is not None and previous != amount:
-                raise PipelineError(f"conflicting amounts for number {int(number):05d}")
+            if not start <= int(number) < start + 5000:
+                raise PipelineError(f"{source}: number {int(number):05d} outside its range")
             prizes[number] = amount
-    if page_count != 20:
-        raise PipelineError(f"expected 20 number-range pages, received {page_count}")
+    if pending_ranges:
+        raise PipelineError(f"missing number-range pages: {', '.join(pending_ranges)}")
     if not prizes:
+        if drawn_count == 0:
+            raise NoResultsYet("source has no awards yet; preserving published history")
         raise PipelineError("source has no awarded numbers; preserving published history")
 
     complete = drawn_count == len(config.summary_keys)
+    if config.key == "navidad":
+        # The last major prize can precede dozens of pedreas. A full summary
+        # alone must never turn remaining tickets into provisional losses.
+        complete = complete and sum(map(int, prizes.values())) == config.expected_total
     status = 2 if complete else 1
     # The legacy UIKit controllers decode this complete object as
     # ``[String: String]``, so every value in the numbers payload (including
@@ -488,11 +520,19 @@ def _payload_years(
             raise PipelineError(f"{filename}: missing explicit year")
 
     summary = payloads[config.summary_file]
+    if require_explicit_year and "timestamp" not in summary:
+        raise PipelineError(f"{config.summary_file}: missing timestamp")
     if "timestamp" in summary:
         timestamp = _integer(summary["timestamp"], f"{config.summary_file}.timestamp")
         if timestamp <= 0:
             raise PipelineError(f"{config.summary_file}: timestamp must be positive")
-        years.add(datetime.fromtimestamp(timestamp, tz=MADRID).year)
+        try:
+            observed = datetime.fromtimestamp(timestamp, tz=MADRID)
+        except (OSError, OverflowError, ValueError) as error:
+            raise PipelineError("invalid summary timestamp") from error
+        if require_explicit_year and observed < config.draw_datetime and summary.get("status") != 0:
+            raise PipelineError("summary timestamp precedes the draw")
+        years.add(observed.year)
     if not years:
         raise PipelineError("payload set does not declare a source year")
     return years
@@ -547,6 +587,79 @@ def _validate_summary_coverage(
             )
 
 
+def _validate_christmas_prizes(
+    summary: dict[str, int], prizes: dict[str, int], status: int
+) -> None:
+    """Check prizes per series without generating a single winning number for publication."""
+    winners = [summary[key] for key in NAVIDAD.five_digit_summary_keys]
+    drawn = {n for n in winners if n >= 0}
+    if len(drawn) != sum(n >= 0 for n in winners):
+        raise PipelineError("duplicate Navidad major prize")
+    if not drawn:
+        # The first awards can all be pedreas. A stale range from a completed
+        # draw would also have refunds, endings or majors, and must not pass.
+        if len(prizes) > 1794 or any(value != 1000 for value in prizes.values()):
+            raise PipelineError("no drawn summary prizes: expected only Navidad pedreas")
+        return
+
+    total = sum(prizes.values())
+    if total > NAVIDAD.expected_total:
+        raise PipelineError(f"prize fund exceeds {NAVIDAD.expected_total}")
+    if status >= 2 and total != NAVIDAD.expected_total:
+        raise PipelineError(f"prize fund is {total}; expected {NAVIDAD.expected_total}")
+
+    # Each announced major makes a set of amounts possible. Unversioned range
+    # pages must not introduce refunds from another draw before the Gordo.
+    components: dict[int, list[int]] = defaultdict(list)
+    for index, (key, amount) in enumerate(NAVIDAD.minimum_major_prizes):
+        winner = summary[key]
+        if winner < 0:
+            continue
+        components[winner].append(amount)
+        if index < 5:
+            start = winner // 100 * 100
+            for number in range(start, start + 100):
+                if number != winner:
+                    components[number].append(1000)
+        if index < 3:
+            for neighbour in ((winner - 1) % 100_000, (winner + 1) % 100_000):
+                components[neighbour].append((20_000, 12_500, 9_600)[index])
+            for number in range(winner % 100, 100_000, 100):
+                if number != winner:
+                    components[number].append(1000)
+    if winners[0] >= 0:
+        for number in range(winners[0] % 10, 100_000, 10):
+            if number != winners[0]:
+                components[number].append(200)
+    actual = {int(key): value for key, value in prizes.items()}
+    pedreas = 0
+    for number, value in actual.items():
+        parts = components.get(number, ())
+        extra = value - sum(parts)
+        if extra == 0:
+            continue
+        if extra == 1000 and number not in drawn:
+            pedreas += 1
+            continue
+        if extra == 1000 and status == 1:
+            # In the 2025 provisional feed two main-prize rows later grew
+            # by 1,000. Keep the source amount provisional without counting
+            # another pedrea or accepting such a discrepancy at completion.
+            continue
+        if status >= 2:
+            raise PipelineError(f"unexpected final amount for {number:05d}")
+        # During the draw a range can still show an earlier subtotal.
+        possible = {0} if number in drawn else {0, 1000}
+        for part in parts:
+            possible |= {subtotal + part for subtotal in possible}
+        if value not in possible:
+            raise PipelineError(f"unexpected Navidad prize {value} for {number:05d}")
+    if pedreas > 1794:
+        raise PipelineError("too many Navidad pedreas")
+    if status >= 2 and (pedreas != 1794 or not components.keys() <= actual.keys()):
+        raise PipelineError("incomplete Navidad final prize coverage")
+
+
 def _validate_current_status(
     config: DrawConfig,
     payload: dict[str, Any],
@@ -589,6 +702,12 @@ def validate_payloads(
     numbers = payloads[config.numbers_file]
     summary = payloads[config.summary_file]
     status_payload = payloads[config.status_file]
+    if require_explicit_year:
+        if any(not isinstance(value, str) for value in numbers.values()):
+            raise PipelineError("numbers must contain only strings for iOS")
+        if any(type(payload[key]) is not int for payload in (summary, status_payload)
+               for key in ("year", "status") if key in payload):
+            raise PipelineError("summary and status metadata must be integers")
     statuses = {
         _integer(numbers.get("status"), f"{config.numbers_file}.status"),
         _integer(summary.get("status"), f"{config.summary_file}.status"),
@@ -618,7 +737,7 @@ def validate_payloads(
         if drawn_count or prizes:
             raise PipelineError("status 0 payload contains published prizes")
     else:
-        if drawn_count == 0 or not prizes:
+        if not prizes or (drawn_count == 0 and (config.key != "navidad" or status != 1)):
             raise PipelineError(f"status {status} payload has no results")
     if status >= 2 and drawn_count != len(summary_values):
         raise PipelineError(f"status {status} summary still has pending prizes")
@@ -626,6 +745,8 @@ def validate_payloads(
         if status < 2:
             raise PipelineError("final validation requires a completed status")
         _validate_final_coverage(config, summary_values, prizes)
+    if config.key == "navidad" and (require_explicit_year or strict_final):
+        _validate_christmas_prizes(summary_values, prizes, status)
 
     return {"year": expected_year, "status": status, "summary": drawn_count, "numbers": len(prizes)}
 
@@ -675,6 +796,7 @@ def write_payloads(directory: Path, payloads: dict[str, dict[str, Any]]) -> None
 
 
 def stage(config: DrawConfig, destination: Path) -> dict[str, int]:
+    _require_draw_started(config)
     summary_html, pages = fetch_source(config)
     candidate = build_candidate(config, summary_html, pages)
     write_payloads(destination, candidate)
@@ -692,6 +814,25 @@ def _semantic_payloads(
     result = json.loads(json.dumps(payloads))
     result[config.summary_file].pop("timestamp", None)
     return result
+
+
+def _preserve_prize_order(
+    config: DrawConfig, current: dict[str, Any], incoming: dict[str, Any]
+) -> None:
+    """Keep each announced fourth/fifth prize in its original client slot."""
+    previous = _summary_values(config, current)
+    for group in config.groups:
+        if len(group.keys) == 1:
+            continue
+        remaining = [incoming[key] for key in group.keys if incoming[key] >= 0]
+        for key in group.keys:
+            if previous[key] >= 0:
+                if previous[key] not in remaining:
+                    raise PipelineError(f"candidate retracts or changes summary prize {key}")
+                remaining.remove(previous[key])
+        additions = iter(remaining)
+        for key in group.keys:
+            incoming[key] = previous[key] if previous[key] >= 0 else next(additions, -1)
 
 
 def _ensure_monotonic(
@@ -737,6 +878,8 @@ def publish(
         config.year,
         require_explicit_year=True,
     )
+    if candidate_metadata["status"] == 0:
+        raise PipelineError("refusing to replace results with an empty draw")
     if candidate_metadata["status"] >= 3:
         validate_payloads(
             config,
@@ -776,18 +919,36 @@ def publish(
                     )
                     return True
                 return False
+            if config.key == "navidad":
+                _preserve_prize_order(config, current[config.summary_file], candidate[config.summary_file])
             _ensure_monotonic(config, current, candidate)
             if _semantic_payloads(config, current) == _semantic_payloads(config, candidate):
                 return False
+            if _integer(candidate[config.summary_file]["timestamp"], "candidate timestamp") < _integer(
+                current[config.summary_file]["timestamp"], "current timestamp"
+            ):
+                raise PipelineError("candidate timestamp is older than published results")
 
     write_payloads(output_dir, candidate)
     return True
 
 
 def update(config: DrawConfig, output_dir: Path, confirm_year: int) -> bool:
+    _require_draw_started(config)
+    if confirm_year != config.year:
+        raise PipelineError(f"confirmation year must be {config.year}")
     with tempfile.TemporaryDirectory(prefix=f"lottery-{config.key}-") as temporary:
         candidate_dir = Path(temporary)
-        stage(config, candidate_dir)
+        try:
+            stage(config, candidate_dir)
+        except NoResultsYet:
+            existing = inspect(config, output_dir)
+            if existing["year"] > config.year or (
+                existing["year"] == config.year and existing["status"] != 0
+            ):
+                raise
+            print("waiting for first awards; published files preserved")
+            return False
         return publish(config, candidate_dir, output_dir, confirm_year)
 
 
@@ -803,6 +964,47 @@ def inspect(config: DrawConfig, directory: Path) -> dict[str, int]:
         year,
         require_explicit_year=False,
     )
+
+
+def verify_public(config: DrawConfig, directory: Path, attempts: int = 1) -> None:
+    """Compare the four client URLs with the validated checkout, including web access."""
+    metadata = inspect(config, directory)
+    payloads = _read_payloads(config, directory, include_current_status=True)
+    if metadata["year"] == config.year:
+        validate_payloads(config, payloads, config.year, require_explicit_year=True)
+    elif metadata["year"] < config.year:
+        _validate_current_status(config, payloads[config.current_status_file], 0)
+    else:
+        raise PipelineError("published year exceeds the configured draw year")
+
+    def check_file(filename: str) -> None:
+        response = requests.get(
+            PUBLIC_BASE + filename,
+            headers={"Origin": WEB_ORIGIN, "Cache-Control": "no-cache", "Accept": "application/json"},
+            timeout=(5, 12),
+            allow_redirects=False,
+        )
+        if response.status_code == 404:
+            raise PublicationMismatch(f"{filename}: public HTTP status 404")
+        if response.status_code != 200:
+            raise PipelineError(f"{filename}: public HTTP status {response.status_code}")
+        if response.headers.get("Access-Control-Allow-Origin") not in {"*", WEB_ORIGIN}:
+            raise PipelineError(f"{filename}: web origin is not allowed by CORS")
+        if response.content != (directory / filename).read_bytes():
+            raise PublicationMismatch(f"{filename}: live content differs from the checkout")
+
+    if not 1 <= attempts <= 5:
+        raise PipelineError("verification requires 1 to 5 attempts")
+    for attempt in range(attempts):
+        try:
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                list(executor.map(check_file, config.publication_filenames))
+            return
+        except (requests.RequestException, PipelineError) as error:
+            if attempt + 1 == attempts:
+                raise
+            print(f"waiting for Pages ({error})", file=sys.stderr)
+            time.sleep(5 * (attempt + 1))
 
 
 def promote(
@@ -892,6 +1094,13 @@ def parser() -> argparse.ArgumentParser:
     inspect_parser.add_argument("draw", choices=CONFIGS)
     inspect_parser.add_argument("--directory", type=Path, default=OUTPUT_DIR)
 
+    public_parser = subcommands.add_parser(
+        "verify-public", help="check HTTPS, browser access and live files against a checkout"
+    )
+    public_parser.add_argument("draw", choices=CONFIGS)
+    public_parser.add_argument("--directory", type=Path, default=OUTPUT_DIR)
+    public_parser.add_argument("--attempts", type=int, default=1)
+
     promote_parser = subcommands.add_parser("promote", help="promote a complete current-year output")
     promote_parser.add_argument("draw", choices=CONFIGS)
     promote_parser.add_argument("--directory", type=Path, default=OUTPUT_DIR)
@@ -942,6 +1151,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "inspect":
             metadata = inspect(config, args.directory)
             print(f"valid published {config.label}: {_metadata_line(metadata)}")
+        elif args.command == "verify-public":
+            verify_public(config, args.directory, args.attempts)
+            print(f"verified all four {config.label} public files and web access")
         elif args.command == "promote":
             promote(
                 config,
@@ -952,6 +1164,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"promoted {config.label} {config.year} to status {args.status}")
         return 0
+    except PublicationMismatch as error:
+        print(f"publication mismatch: {error}", file=sys.stderr)
+        return 3
     except (PipelineError, requests.RequestException) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
