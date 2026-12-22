@@ -1,4 +1,5 @@
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -115,6 +116,31 @@ def full_christmas_draw():
 
 
 class PipelineTests(unittest.TestCase):
+    def test_navidad_launchers_update_output_instead_of_only_staging(self):
+        launchers = (
+            "NumerosLoteriaNavidad.py", "NumerosLoteriaNavidadAuto.py",
+            "LoteriaNavidadResumen.py", "LoteriaResumenNavidadAuto.py",
+            "LoteriaNavidadStatus.py", "automate_script.py",
+        )
+        source = summary_html(NAVIDAD, {"numero6": 321}), pages(
+            NAVIDAD, {"321": "60000", "60420": "1000"}
+        )
+        with patch("lottery_pipeline.fetch_source", return_value=source), patch(
+            "lottery_pipeline._madrid_now", return_value=draw_time(NAVIDAD, 9)
+        ):
+            for filename in launchers:
+                with self.subTest(filename=filename), tempfile.TemporaryDirectory() as temp:
+                    output = Path(temp)
+                    with patch("lottery_pipeline.OUTPUT_DIR", output), patch("builtins.print") as log:
+                        with self.assertRaises(SystemExit) as exit_result:
+                            runpy.run_path(str(OUTPUT_DIR.parent / filename), run_name="__main__")
+                    self.assertEqual(exit_result.exception.code, 0)
+                    self.assertEqual(inspect(NAVIDAD, output), {
+                        "year": 2026, "status": 1, "summary": 1, "numbers": 2,
+                    })
+                    self.assertIn("summary=1 numbers=2", str(log.call_args))
+                    self.assertTrue((output / NAVIDAD.current_status_file).exists())
+
     def test_seasons_and_scheduled_dates_are_pinned(self):
         self.assertEqual(NAVIDAD.year, 2026)
         self.assertEqual(NINO.year, 2027)

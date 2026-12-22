@@ -111,7 +111,13 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-Preparar una candidatura revisable sin tocar los endpoints públicos:
+Durante el sorteo, basta con ejecutar `python NumerosLoteriaNavidad.py`.
+Los lanzadores de números, resumen y estado de Navidad ejecutan la misma
+actualización completa de los cuatro JSON en `output/`. El resultado indica
+cuántos números y premios mayores hay. Para desplegarlos hay que subir los
+cambios a `main`.
+
+Para revisar los resultados antes de escribir en `output/`, usa `stage`.
 
 ```bash
 python lottery_pipeline.py stage navidad --destination .lottery-staging/navidad-2026

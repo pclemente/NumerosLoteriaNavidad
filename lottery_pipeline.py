@@ -1164,9 +1164,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "publish":
             changed = publish(config, args.candidate, args.output, args.confirm_year)
             print("published candidate" if changed else "published output already up to date")
+            print(f"{args.output}: {_metadata_line(inspect(config, args.output))}")
         elif args.command == "update":
             changed = update(config, args.output, args.confirm_year)
             print("published source update" if changed else "published output already up to date")
+            print(f"{args.output}: {_metadata_line(inspect(config, args.output))}")
         elif args.command == "inspect":
             metadata = inspect(config, args.directory)
             print(f"valid published {config.label}: {_metadata_line(metadata)}")
