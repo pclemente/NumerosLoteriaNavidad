@@ -88,6 +88,10 @@ números ausentes. Si RTVE reordena los cuartos o quintos, se mantienen las
 posiciones ya publicadas. En El Niño el estado `2` requiere el resumen
 completo. Se actualiza `CurrentStatus` junto a los otros tres ficheros.
 Nunca se asignan automáticamente los estados oficiales `3` o `4`.
+Cuando ya hay 13 premios principales, el script indica el importe por serie
+y la cantidad que falta hasta los 14 millones. También avisa si hay filas
+con importes que no se han podido interpretar. Los enlaces a PDF de la
+temporada sirven para la revisión manual y no cambian el estado.
 Si los datos validados no han cambiado, tampoco actualiza el timestamp ni crea
 un commit. El workflow añade exclusivamente los cuatro JSON del sorteo
 seleccionado.

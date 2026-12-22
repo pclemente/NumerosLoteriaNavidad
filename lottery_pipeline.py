@@ -333,6 +333,7 @@ def parse_numbers_html(html: str, config: DrawConfig, source: str = "numbers") -
         raise PipelineError(f"{source}: missing table#millares")
 
     prizes: dict[str, str] = {}
+    skipped_amounts = 0
     for row in table.find_all("tr"):
         cells = row.find_all("td", recursive=False)
         number_node = row.select_one(".n") if len(cells) == 1 or row.get("class") else None
@@ -347,8 +348,13 @@ def parse_numbers_html(html: str, config: DrawConfig, source: str = "numbers") -
             number_text = cells[0].get_text(" ", strip=True).replace(".", "")
             amount_text = cells[2].get_text(" ", strip=True)
         else:
+            # The outer row labels the whole range and contains a nested table.
+            if cells and not row.find("tr") and re.search(r"\d\s*€", row.get_text(" ", strip=True)):
+                skipped_amounts += 1
             continue
         if not number_text.isdigit():
+            if re.search(r"\d\s*€", amount_text):
+                skipped_amounts += 1
             continue
         number = int(number_text)
         if not 0 <= number <= 99_999:
@@ -360,6 +366,11 @@ def parse_numbers_html(html: str, config: DrawConfig, source: str = "numbers") -
         if previous is not None and previous != rendered_amount:
             raise PipelineError(f"{source}: conflicting amounts for number {number:05d}")
         prizes[key] = rendered_amount
+    rendered_amounts = len(re.findall(r"\d\s*€", table.get_text(" ", strip=True)))
+    if skipped_amounts:
+        warnings.warn(f"{source}: {skipped_amounts} prize rows could not be read", RuntimeWarning)
+    elif rendered_amounts and rendered_amounts != len(prizes):
+        warnings.warn(f"{source}: {rendered_amounts} amounts for {len(prizes)} numbers", RuntimeWarning)
     return prizes
 
 
@@ -821,10 +832,31 @@ def write_payloads(directory: Path, payloads: dict[str, dict[str, Any]]) -> None
         os.replace(temporary, path)
 
 
+def _report_navidad_progress(html: str, candidate: dict[str, dict[str, Any]]) -> None:
+    """Explain why a full summary can still be missing prize money."""
+    summary = candidate[NAVIDAD.summary_file]
+    if any(summary[key] < 0 for key in NAVIDAD.summary_keys):
+        return
+    total = sum(_prizes(NAVIDAD, candidate[NAVIDAD.numbers_file]).values())
+    print(
+        f"RTVE: 13 major prizes, {total} EUR per series, "
+        f"{NAVIDAD.expected_total - total} EUR pending"
+    )
+    # A link is a review aid only. It cannot confirm an official result.
+    for link in BeautifulSoup(html, "html.parser").find_all("a", href=True):
+        target = link["href"].split("?", 1)[0].split("#", 1)[0]
+        if str(NAVIDAD.year) in target and re.fullmatch(
+            r"https://www\.(?:loteriasyapuestas|rtve)\.es/[-a-zA-Z0-9_./%]+\.pdf", target, re.I
+        ):
+            print(f"RTVE: PDF for review {target}")
+
+
 def stage(config: DrawConfig, destination: Path) -> dict[str, int]:
     _require_draw_started(config)
     summary_html, pages = fetch_source(config)
     candidate = build_candidate(config, summary_html, pages)
+    if config.key == "navidad":
+        _report_navidad_progress(summary_html, candidate)
     write_payloads(destination, candidate)
     return validate_payloads(
         config,

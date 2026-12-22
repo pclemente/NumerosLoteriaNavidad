@@ -21,6 +21,7 @@ from lottery_pipeline import (
     PipelineError,
     WEB_ORIGIN,
     _numbers_urls,
+    _report_navidad_progress,
     build_candidate,
     current_status_payload,
     fetch_source,
@@ -263,6 +264,35 @@ class PipelineTests(unittest.TestCase):
     def test_real_shape_range_title_may_omit_year(self):
         html = numbers_html(NINO, {"6703": "2000000"}).replace(" 2027", "")
         self.assertEqual(parse_numbers_html(html, NINO), {"6703": "2000000"})
+
+    def test_alert_on_unreadable_prize_rows_without_fabricating_numbers(self):
+        html = numbers_html(NAVIDAD, {"005": "1000"}).replace(
+            "</table>",
+            "<tr><td>?</td><td>P</td><td>1.000 €</td></tr>"
+            "<tr><td colspan='3'>Premio 1.000&#x20AC;</td></tr></table>",
+        )
+        with self.assertWarnsRegex(RuntimeWarning, "2 prize rows could not be read"):
+            self.assertEqual(parse_numbers_html(html, NAVIDAD), {"5": "1000"})
+
+    def test_nested_range_labels_do_not_count_as_prizes(self):
+        html = numbers_html(NAVIDAD, {"33": "1000"})
+        html = html.replace('<table id="millares">', '<table id="millares"><tr><td>0<table>')
+        html = html.replace("</table>", "</table></td></tr></table>")
+        with patch("lottery_pipeline.warnings.warn") as warn:
+            self.assertEqual(parse_numbers_html(html, NAVIDAD), {"33": "1000"})
+            warn.assert_not_called()
+
+    def test_remaining_fund_and_pdf_are_diagnostic_only(self):
+        data = deepcopy(full_christmas_draw())
+        del data[NAVIDAD.numbers_file]["7001"]
+        document = "https://www.loteriasyapuestas.es/SM_LISTAOFICIAL.A2026.pdf"
+        html = f'<a href="{document}">Lista</a><a href="https://example.org/2026.pdf">Other</a>'
+        with patch("builtins.print") as log:
+            _report_navidad_progress(html, data)
+        self.assertIn("1000 EUR pending", str(log.call_args_list))
+        self.assertIn(document, str(log.call_args_list))
+        self.assertNotIn("example.org", str(log.call_args_list))
+        self.assertEqual(data[NAVIDAD.status_file]["status"], 2)
 
     def test_partial_candidate_has_explicit_consistent_year_and_status(self):
         payloads = candidate(NAVIDAD, {"numero1": 12345}, {"12345": "4000000"})
