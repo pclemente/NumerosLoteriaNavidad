@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from copy import deepcopy
@@ -305,10 +307,29 @@ class PipelineTests(unittest.TestCase):
         ]) as get, patch("lottery_pipeline.time.sleep"):
             self.assertEqual(fetch_text(url), "html")
             self.assertEqual(get.call_count, 3)
+            self.assertTrue(all(call.kwargs.get("verify") is False for call in get.call_args_list))
         with patch("lottery_pipeline.requests.get", side_effect=requests.exceptions.SSLError) as get:
             with self.assertRaises(requests.exceptions.SSLError):
                 fetch_text(url)
             self.assertEqual(get.call_count, 1)
+
+    def test_only_rtve_insecure_request_warning_is_suppressed(self):
+        code = """
+import warnings
+import lottery_pipeline
+from urllib3.exceptions import InsecureRequestWarning
+warnings.warn("Unverified HTTPS request is being made to host 'www.rtve.es'.", InsecureRequestWarning)
+warnings.warn("Unverified HTTPS request is being made to host 'example.com'.", InsecureRequestWarning)
+"""
+        result = subprocess.run(
+            [sys.executable, "-W", "default", "-c", code],
+            cwd=Path(__file__).resolve().parent.parent,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertNotIn("www.rtve.es", result.stderr)
+        self.assertIn("example.com", result.stderr)
 
     def test_stage_never_fetches_before_draw(self):
         with patch("lottery_pipeline.fetch_source") as fetch, patch(
@@ -400,6 +421,7 @@ class PipelineTests(unittest.TestCase):
         def serve(url, **options):
             self.assertEqual(options["headers"]["Origin"], WEB_ORIGIN)
             self.assertFalse(options["allow_redirects"])
+            self.assertNotIn("verify", options)
             filename = url.removeprefix(PUBLIC_BASE)
             self.assertIn(filename, NAVIDAD.publication_filenames)
             return Mock(status_code=200, content=(OUTPUT_DIR / filename).read_bytes(),

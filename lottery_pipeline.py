@@ -10,6 +10,7 @@ import re
 import sys
 import tempfile
 import time
+import warnings
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -21,6 +22,13 @@ from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
+from urllib3.exceptions import InsecureRequestWarning
+
+warnings.filterwarnings(
+    "ignore",
+    message=r"Unverified HTTPS request is being made to host 'www\.rtve\.es'\.",
+    category=InsecureRequestWarning,
+)
 
 try:
     import truststore
@@ -29,7 +37,7 @@ try:
 except ImportError:
     # GitHub-hosted runners and most Python installations already have a usable
     # CA bundle. The optional dependency makes local Python use the OS trust
-    # store as well; TLS verification is never disabled.
+    # store as well for requests that verify TLS certificates.
     pass
 
 
@@ -364,6 +372,7 @@ def fetch_text(url: str) -> str:
                 url,
                 headers={"User-Agent": USER_AGENT, "Accept": "text/html", "Cache-Control": "no-cache"},
                 timeout=(8, 25),
+                verify=False,
             )
             if response.status_code not in {408, 429, 500, 502, 503, 504} or attempt == 2:
                 response.raise_for_status()

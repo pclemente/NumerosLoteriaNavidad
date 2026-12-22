@@ -75,6 +75,10 @@ casos:
 - una actualización del mismo año retira o reduce un importe, o cambia un
   número ya publicado en el resumen; los premios acumulados sí pueden aumentar.
 
+Las consultas a RTVE usan HTTPS sin verificar el certificado TLS, por lo que
+podrían aceptar datos manipulados por un intermediario. Las comprobaciones de
+los endpoints públicos siguen verificando sus certificados.
+
 El productor asigna estado `1` desde el primer premio. En Navidad el estado
 `2` exige los 13 premios mayores y los 14 millones de euros por serie. Se
 comprueban las aproximaciones, centenas, terminaciones, reintegros y
