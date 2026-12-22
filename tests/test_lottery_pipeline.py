@@ -592,12 +592,15 @@ warnings.warn("Unverified HTTPS request is being made to host 'example.com'.", I
             for file in (NAVIDAD.status_file, NAVIDAD.summary_file):
                 current[file]["status"] = 1
             current[NAVIDAD.numbers_file]["status"] = "1"
+            current[NAVIDAD.status_file].pop("message", None)
             current[NAVIDAD.current_status_file] = current_status_payload(NAVIDAD, 1)
             del current[NAVIDAD.numbers_file]["7001"]
             write_payloads(output, current)
             with patch("lottery_pipeline._madrid_now", return_value=draw_time(NAVIDAD)):
                 promote(NAVIDAD, output, 2, 2026, officially_verified=False)
             self.assertEqual(inspect(NAVIDAD, output)["status"], 2)
+            self.assertEqual(json.loads((output / NAVIDAD.status_file).read_text())["message"],
+                             current_status_payload(NAVIDAD, 2)["message"])
             self.assertEqual(json.loads((output / NAVIDAD.summary_file).read_text())["pendingPedreas"], 1)
             with self.assertRaisesRegex(PipelineError, "prize fund"):
                 promote(NAVIDAD, output, 4, 2026, officially_verified=True)

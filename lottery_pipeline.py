@@ -503,6 +503,8 @@ def build_candidate(
         )
 
     status_payload = {"status": status, "year": config.year, "error": 0}
+    if config.key == "navidad" and status >= 2:
+        status_payload["message"] = current_status_payload(config, status)["message"]
     candidate = {
         config.numbers_file: numbers,
         config.summary_file: summary,
@@ -749,6 +751,8 @@ def validate_payloads(
     status = statuses.pop()
     if status not in {0, 1, 2, 3, 4}:
         raise PipelineError(f"unknown lottery status {status}")
+    if "message" in status_payload and status_payload["message"] != current_status_payload(config, status)["message"]:
+        raise PipelineError("status message differs from CurrentStatus")
     if config.current_status_file in payloads:
         _validate_current_status(
             config,
@@ -962,6 +966,7 @@ def mark_draw_finished(payloads: dict[str, dict[str, Any]]) -> None:
     payloads[config.numbers_file]["status"] = "2"
     payloads[config.status_file]["status"] = 2
     payloads[config.current_status_file] = current_status_payload(config, 2)
+    payloads[config.status_file]["message"] = payloads[config.current_status_file]["message"]
     validate_payloads(config, payloads, config.year, require_explicit_year=True)
 
 
@@ -1167,6 +1172,8 @@ def promote(
     payloads[config.summary_file]["status"] = status
     payloads[config.status_file]["status"] = status
     payloads[config.current_status_file] = current_status_payload(config, status)
+    if config.key == "navidad":
+        payloads[config.status_file]["message"] = payloads[config.current_status_file]["message"]
     validate_payloads(
         config,
         payloads,

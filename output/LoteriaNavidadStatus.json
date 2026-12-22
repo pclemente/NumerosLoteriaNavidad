@@ -1,5 +1,6 @@
 {
   "status": 2,
   "year": 2026,
-  "error": 0
+  "error": 0,
+  "message": "El sorteo ha finalizado."
 }

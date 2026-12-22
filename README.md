@@ -79,8 +79,8 @@ Las consultas a RTVE usan HTTPS sin verificar el certificado TLS, por lo que
 podrían aceptar datos manipulados por un intermediario. Las comprobaciones de
 los endpoints públicos siguen verificando sus certificados.
 
-El productor asigna estado `1` desde el primer premio. En Navidad el estado
-`2` exige los 13 premios mayores y los 14 millones de euros por serie. Se
+El productor asigna estado `1` desde el primer premio. En Navidad el paso
+automático a `2` exige los 13 premios mayores y los 14 millones de euros por serie. Se
 comprueban las aproximaciones, centenas, terminaciones, reintegros y
 acumulaciones. Las 1.794 pedreas deben completar el reparto. Estas reglas
 sirven para validar los importes publicados por RTVE y nunca para rellenar
@@ -88,6 +88,21 @@ números ausentes. Si RTVE reordena los cuartos o quintos, se mantienen las
 posiciones ya publicadas. En El Niño el estado `2` requiere el resumen
 completo. Se actualiza `CurrentStatus` junto a los otros tres ficheros.
 Nunca se asignan automáticamente los estados oficiales `3` o `4`.
+
+Si se confirma el fin del sorteo y RTVE aún incorpora las últimas pedreas,
+`python lottery_pipeline.py promote navidad --status 2 --confirm-year 2026`
+permite cerrar el directo. Se exigen los 13 premios principales y todas sus
+aproximaciones, centenas, terminaciones y reintegros. El resumen indica en
+`pendingPedreas` cuántas pedreas faltan. Cada consulta conserva el cierre y
+elimina ese campo al completar el reparto. La validación final exige el
+total íntegro. Al cerrar Navidad, el archivo de estado de iOS incluye el
+mismo `message` que `CurrentStatus`.
+
+Si RTVE retira o reduce un premio, `update` conserva la publicación anterior
+y deja una copia para revisión en `.lottery-staging/navidad-2026-review/`.
+Las rectificaciones revisadas llevan `correctedAt` (hora Unix en segundos) y
+`prizeTotal` (euros por serie) en el resumen para que la web pueda reconocerlas.
+
 Cuando ya hay 13 premios principales, el script indica el importe por serie
 y la cantidad que falta hasta los 14 millones. También avisa si hay filas
 con importes que no se han podido interpretar. Los enlaces a PDF de la
@@ -193,7 +208,7 @@ usará como fuente futura sin contrastarlo antes con la lista oficial.
 | ---: | --- | --- |
 | `0` | `not_started` | `El sorteo aún no ha comenzado.` |
 | `1` | `in_progress` | `El sorteo está en curso.` |
-| `2` | `completed_pending_verification` | `El sorteo ha finalizado y está pendiente de verificación oficial.` |
+| `2` | `completed_pending_verification` | `El sorteo ha finalizado.` |
 | `3` | `official_list_available` | `La lista oficial del sorteo está disponible.` |
 | `4` | `officially_verified` | `Los resultados del sorteo se han verificado con la lista oficial.` |
 
